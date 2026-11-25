@@ -1,0 +1,10 @@
+# Server dependencies. torch is NOT listed: install it separately, matching your
+# machine (CPU-only wheel, CUDA wheel, or torch==2.2.2 on an Intel Mac), e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+fastapi
+uvicorn
+safetensors
+huggingface_hub
+regex
+pytest
+httpx
