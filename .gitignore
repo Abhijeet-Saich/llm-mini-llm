@@ -1,3 +1,23 @@
+# Python
+.venv/
+__pycache__/
 
+# Model checkpoints and exported weights (large; published on Hugging Face instead)
+checkpoints/
+export/
+*.part
+*.pt
+*.bin
+*.safetensors
 
-/.venv
+# Training data shards (rebuilt with scripts/prepare_data.py)
+data/fineweb/
+data/fineweb*/
+# ...but the trained tokenizer is small and needed to run the model
+!data/tokenizer.json
+
+# Chat history written by the server (server/config.py DB_PATH)
+app_data/
+
+# Secrets
+.env
