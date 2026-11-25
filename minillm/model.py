@@ -4,6 +4,7 @@ Part 1 of 4: config, embeddings, and the output head.
 Part 2 of 4: causal self-attention.
 Part 3 of 4: the MLP, the transformer block, and the full model.
 Part 4 of 4: generating text.
+Step 7: a KV cache, so generating each new token is fast.
 
 The job of the model: given a sequence of token ids, predict the NEXT token at
 every position. Part 1 builds the input and output ends of the model:
@@ -30,6 +31,26 @@ class GPTConfig:
     n_layer: int = 12         # number of transformer blocks (Part 3)
     n_head: int = 10          # attention heads per block (Part 2)
     n_embd: int = 640         # size of the vector that represents each token
+
+
+class KVCache:
+    """
+    Step 7: remembers every layer's keys and values for the tokens seen so far.
+
+    Without a cache, writing token 501 means running all 500 earlier tokens
+    through every layer AGAIN, just to rebuild keys and values we already
+    computed for token 500. With the cache, each step feeds in ONLY the new
+    token: its query looks at the stored keys/values, and its own key/value
+    is appended for next time.
+    """
+
+    def __init__(self, n_layer):
+        self.k = [None] * n_layer   # one (B, n_head, T_so_far, head_dim) tensor per layer
+        self.v = [None] * n_layer
+
+    def length(self):
+        """How many positions are already stored."""
+        return 0 if self.k[0] is None else self.k[0].size(2)
 
 
 class CausalSelfAttention(nn.Module):
@@ -59,7 +80,7 @@ class CausalSelfAttention(nn.Module):
         self.use_flash = True   # fast built-in version; False = the readable version below
         self.att_weights = None  # filled in by the readable version, for inspection
 
-    def forward(self, x):
+    def forward(self, x, cache=None, layer=0):
         B, T, C = x.shape
         q, k, v = self.qkv(x).split(C, dim=2)            # each (B, T, C)
 
@@ -70,16 +91,34 @@ class CausalSelfAttention(nn.Module):
         k = k.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
         v = v.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
 
+        if cache is not None:
+            # Step 7: put the stored keys/values in front of the new ones, and
+            # store the combined result for the next call.
+            if cache.k[layer] is not None:
+                k = torch.cat([cache.k[layer], k], dim=2)
+                v = torch.cat([cache.v[layer], v], dim=2)
+            cache.k[layer], cache.v[layer] = k, v
+        past = k.size(2) - T          # positions that came before these T new ones
+
         if self.use_flash:
             # Same math as below, done by an optimized PyTorch kernel.
-            y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            if past == 0:
+                y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+            elif T == 1:
+                # One new token may look at everything before it: no mask needed.
+                y = F.scaled_dot_product_attention(q, k, v)
+            else:
+                mask = torch.ones(T, k.size(2), dtype=torch.bool, device=x.device).tril(diagonal=past)
+                y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
         else:
             # 1. Score every query against every key: (B, nh, T, T).
             #    Dividing by sqrt(head_dim) keeps scores from growing with vector size.
             scores = (q @ k.transpose(-2, -1)) / math.sqrt(self.head_dim)
             # 2. Causal mask: position i may only look at positions 0..i.
             #    Future positions get -inf, which softmax turns into exactly 0.
-            mask = torch.tril(torch.ones(T, T, dtype=torch.bool, device=x.device))
+            #    (With a cache, new token i sits at position past + i, so it may
+            #    look at keys 0..past+i. Without a cache, past = 0.)
+            mask = torch.ones(T, k.size(2), dtype=torch.bool, device=x.device).tril(diagonal=past)
             scores = scores.masked_fill(~mask, float("-inf"))
             # 3. Softmax turns each row of scores into weights that sum to 1.
             weights = F.softmax(scores, dim=-1)
@@ -125,8 +164,8 @@ class Block(nn.Module):
         self.ln_2 = nn.LayerNorm(config.n_embd)
         self.mlp = MLP(config)
 
-    def forward(self, x):
-        x = x + self.attn(self.ln_1(x))   # positions talk to each other
+    def forward(self, x, cache=None, layer=0):
+        x = x + self.attn(self.ln_1(x), cache, layer)   # positions talk to each other
         x = x + self.mlp(self.ln_2(x))    # each position thinks on its own
         return x
 
@@ -174,16 +213,17 @@ class GPT(nn.Module):
         if isinstance(module, nn.Linear) and module.bias is not None:
             nn.init.zeros_(module.bias)
 
-    def forward(self, idx, targets=None):
+    def forward(self, idx, targets=None, cache=None):
         # idx: token ids, shape (B, T) = (batch size, sequence length)
         B, T = idx.shape
-        assert T <= self.config.block_size, f"sequence of {T} is longer than block_size"
+        offset = cache.length() if cache is not None else 0   # tokens already in the cache
+        assert offset + T <= self.config.block_size, f"sequence of {offset + T} is longer than block_size"
 
-        pos = torch.arange(T, device=idx.device)       # [0, 1, 2, ..., T-1]
+        pos = torch.arange(offset, offset + T, device=idx.device)   # positions of the NEW tokens
         x = self.wte(idx) + self.wpe(pos)              # (B, T, C) + (T, C) -> (B, T, C)
 
-        for block in self.blocks:
-            x = block(x)
+        for i, block in enumerate(self.blocks):
+            x = block(x, cache, i)
 
         x = self.ln_f(x)
         logits = self.lm_head(x)                       # (B, T, vocab_size)
@@ -196,19 +236,46 @@ class GPT(nn.Module):
         return logits, loss
 
     @torch.no_grad()   # no training here, so skip gradient bookkeeping
-    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None, stop_token=None):
+    def generate_stream(self, idx, max_new_tokens, temperature=1.0, top_k=None,
+                        stop_token=None, use_cache=True, repetition_penalty=1.0):
         """
-        Part 4: write text, one token at a time.
+        Write text one token at a time, handing back each new token as soon as
+        it's picked (so a chat program can print it right away).
         idx: (B, T) token ids to start from (the "prompt").
-        Each loop: run the model, look ONLY at the scores for the last position
-        (that's the prediction for the next token), pick a token, append it,
-        and feed the longer sequence back in.
+        Each loop: look ONLY at the scores for the last position (the prediction
+        for the next token), pick a token, and feed it back in.
+        repetition_penalty > 1 makes tokens already in the text less likely
+        (small models love to loop); 1.0 = off, exactly the plain behavior.
         """
+        cache = KVCache(len(self.blocks)) if use_cache else None
+        next_input = idx
         for _ in range(max_new_tokens):
-            # The model can't see more than block_size tokens, so keep the most recent.
-            idx_cond = idx[:, -self.config.block_size:]
-            logits, _ = self(idx_cond)
+            if cache is None:
+                # No cache: rerun everything, keeping the most recent block_size tokens.
+                logits, _ = self(idx[:, -self.config.block_size:])
+            else:
+                # With a cache, positions can't slide, so stop when the context is full.
+                if cache.length() + next_input.size(1) > self.config.block_size:
+                    break
+                # First call: the whole prompt. After that: only the newest token.
+                logits, _ = self(next_input, cache=cache)
             logits = logits[:, -1, :]                        # (B, vocab_size)
+
+            if repetition_penalty != 1.0:
+                # Every token id already in the (visible) text gets pushed down:
+                # a positive score is divided, a negative one multiplied, so
+                # either way it moves toward "less likely".
+                seen = idx[:, -self.config.block_size:]
+                scores = logits.gather(1, seen)
+                scores = torch.where(scores > 0, scores / repetition_penalty,
+                                     scores * repetition_penalty)
+                if stop_token is not None:
+                    # Earlier assistant turns end with the stop token; it must
+                    # stay just as easy to write, or replies never end.
+                    stop_score = logits[:, stop_token].clone()
+                logits = logits.scatter(1, seen, scores)
+                if stop_token is not None:
+                    logits[:, stop_token] = stop_score
 
             if temperature == 0:
                 # Greedy: always take the single most likely token.
@@ -225,10 +292,19 @@ class GPT(nn.Module):
                 next_id = torch.multinomial(probs, num_samples=1)  # roll a weighted die
 
             idx = torch.cat([idx, next_id], dim=1)
+            next_input = next_id
+            yield next_id
             # Step 6: stop early once the model writes the stop token (e.g. <|assistant_end|>).
             if stop_token is not None and (next_id == stop_token).all():
                 break
-        return idx
+
+    @torch.no_grad()
+    def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,
+                 stop_token=None, use_cache=True, repetition_penalty=1.0):
+        """Same as generate_stream, but returns the prompt + all new tokens at once."""
+        new = list(self.generate_stream(idx, max_new_tokens, temperature, top_k,
+                                        stop_token, use_cache, repetition_penalty))
+        return torch.cat([idx] + new, dim=1)
 
     def num_params(self):
         # .parameters() lists the shared (tied) matrix only once

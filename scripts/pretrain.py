@@ -7,7 +7,7 @@ Local test on your Mac (tiny model, CPU, a few minutes):
 Continue a run that stopped (crash, Ctrl+C, Modal timeout):
     python -m scripts.pretrain --preset tiny --resume
 
-On Modal (Step 5): --preset rehearsal (70M, cheap test run), then --preset large (320M).
+On Modal (Step 5): --preset rehearsal (70M, cheap test run), --preset large (320M), --preset xl (~930M).
 Any setting can be overridden, e.g.  --max-steps 1000 --lr 1e-3
 """
 
@@ -15,6 +15,7 @@ import argparse
 import contextlib
 import math
 import os
+import sys
 import time
 from dataclasses import asdict
 
@@ -23,6 +24,10 @@ import torch
 from minillm.dataloader import ShardLoader
 from minillm.model import GPT, GPTConfig
 from minillm.tokenizer import Tokenizer
+
+# Exit code meaning "stopped early because of --time-limit-hours; checkpoint
+# saved, run again with --resume". The Modal wrapper watches for it.
+EXIT_TIME_LIMIT = 75
 
 # Sets of defaults. "tiny" runs on a laptop CPU; "rehearsal" and "large" run on a GPU.
 PRESETS = {
@@ -47,6 +52,14 @@ PRESETS = {
         lr=3e-4,                               # bigger models need gentler steps
         eval_every=500, eval_batches=40, sample_every=1000, save_every=500, log_every=10,
     ),
+    # XL: ~930M parameters on 20B tokens (~20 tokens per parameter).
+    "xl": dict(
+        n_layer=32, n_head=24, n_embd=1536, block_size=1024,
+        batch_size=16, grad_accum=32,          # still 524,288 tokens per step, half the memory per micro-batch
+        max_steps=38150, warmup_steps=700,     # 38,150 x 524,288 = 20.0B tokens
+        lr=2e-4,                               # gentler again for the bigger model
+        eval_every=1000, eval_batches=80, sample_every=2000, save_every=250, log_every=10,
+    ),
 }
 
 
@@ -58,6 +71,8 @@ def parse_args():
     p.add_argument("--out-dir", default="checkpoints/pretrain")
     p.add_argument("--resume", action="store_true", help="continue from out-dir/ckpt.pt")
     p.add_argument("--compile", action="store_true", help="torch.compile (GPU only, faster)")
+    p.add_argument("--time-limit-hours", type=float, default=None,
+                   help="save and exit (code %d) once this much time has passed" % EXIT_TIME_LIMIT)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--min-lr-frac", type=float, default=0.1)
     p.add_argument("--weight-decay", type=float, default=0.1)
@@ -88,6 +103,7 @@ def get_lr(step, args):
 
 def main():
     args = parse_args()
+    run_start = time.time()
     os.makedirs(args.out_dir, exist_ok=True)
     ckpt_path = os.path.join(args.out_dir, "ckpt.pt")
     log_path = os.path.join(args.out_dir, "log.csv")
@@ -235,6 +251,16 @@ def main():
 
         if done % args.save_every == 0 or last:
             save(done)
+
+        # Out of time (e.g. Modal's 24h limit is near): save now and stop, so
+        # the next run picks up from exactly here instead of the last save.
+        if (args.time_limit_hours and not last
+                and time.time() - run_start > args.time_limit_hours * 3600):
+            if done % args.save_every != 0:
+                save(done)
+            print(f"time limit of {args.time_limit_hours}h reached at step {done}; "
+                  f"exiting so the run can be resumed", flush=True)
+            sys.exit(EXIT_TIME_LIMIT)
 
 
 if __name__ == "__main__":

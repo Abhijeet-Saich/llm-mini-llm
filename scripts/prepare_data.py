@@ -18,6 +18,7 @@ straight out of these files.
 
 import argparse
 import os
+import sys
 import time
 from itertools import islice
 from multiprocessing import Pool
@@ -27,7 +28,6 @@ from tqdm import tqdm
 
 from minillm.fineweb import iter_documents
 from minillm.tokenizer import Tokenizer
-import sys 
 
 # Each worker process loads its own copy of the tokenizer once, here.
 tokenizer = None
@@ -61,6 +61,8 @@ def main():
     parser.add_argument("--val-tokens", type=int, default=2_000_000)
     parser.add_argument("--shard-tokens", type=int, default=50_000_000)
     parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--sample", default="sample-10BT",
+                        help="FineWeb-Edu sample: sample-10BT or sample-100BT")
     args = parser.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
@@ -82,7 +84,7 @@ def main():
     t0 = time.time()
     bar = tqdm(total=args.max_tokens, unit="tok", unit_scale=True)
     with Pool(args.workers, initializer=init_worker, initargs=(args.tokenizer,)) as pool:
-        for batch in batches(iter_documents(), 256):
+        for batch in batches(iter_documents(args.sample), 256):
             for ids in pool.map(tokenize_doc, batch, chunksize=8):
                 # Copy this document's tokens into the buffer. A document may be
                 # split across two shards; that's fine, training reads a stream.
