@@ -237,7 +237,8 @@ class GPT(nn.Module):
 
     @torch.no_grad()   # no training here, so skip gradient bookkeeping
     def generate_stream(self, idx, max_new_tokens, temperature=1.0, top_k=None,
-                        stop_token=None, use_cache=True, repetition_penalty=1.0):
+                        stop_token=None, use_cache=True, repetition_penalty=1.0,
+                        penalty_start=0):
         """
         Write text one token at a time, handing back each new token as soon as
         it's picked (so a chat program can print it right away).
@@ -246,6 +247,9 @@ class GPT(nn.Module):
         for the next token), pick a token, and feed it back in.
         repetition_penalty > 1 makes tokens already in the text less likely
         (small models love to loop); 1.0 = off, exactly the plain behavior.
+        penalty_start: only tokens at positions >= this count as "already in
+        the text" (e.g. skip a persona's example answers, whose words we WANT
+        reused). 0 = the whole visible text.
         """
         cache = KVCache(len(self.blocks)) if use_cache else None
         next_input = idx
@@ -265,7 +269,8 @@ class GPT(nn.Module):
                 # Every token id already in the (visible) text gets pushed down:
                 # a positive score is divided, a negative one multiplied, so
                 # either way it moves toward "less likely".
-                seen = idx[:, -self.config.block_size:]
+                first = max(penalty_start, idx.size(1) - self.config.block_size)
+                seen = idx[:, first:]
                 scores = logits.gather(1, seen)
                 scores = torch.where(scores > 0, scores / repetition_penalty,
                                      scores * repetition_penalty)
@@ -300,10 +305,11 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=1.0, top_k=None,
-                 stop_token=None, use_cache=True, repetition_penalty=1.0):
+                 stop_token=None, use_cache=True, repetition_penalty=1.0, penalty_start=0):
         """Same as generate_stream, but returns the prompt + all new tokens at once."""
         new = list(self.generate_stream(idx, max_new_tokens, temperature, top_k,
-                                        stop_token, use_cache, repetition_penalty))
+                                        stop_token, use_cache, repetition_penalty,
+                                        penalty_start))
         return torch.cat([idx] + new, dim=1)
 
     def num_params(self):

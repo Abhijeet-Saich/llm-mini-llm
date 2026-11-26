@@ -253,3 +253,100 @@ def test_repetition_penalty_exempts_stop_token(model_dir, tok):
     # Without the exemption, 10 / 50 = 0.2 would lose: check that it really is penalised.
     out = model.generate(idx, 1, temperature=0, stop_token=None, repetition_penalty=50.0)
     assert out[0, -1].item() != stop
+
+
+# ---------------------------------------------------------------- penalty_start (Phase 2, A1)
+def force_logits(model, scores):
+    """Make the model always output the given {token_id: logit} (0 for the rest)."""
+    def hook(module, inputs, output):
+        output.zero_()
+        for token, value in scores.items():
+            output[..., token] = value
+        return output
+    return model.lm_head.register_forward_hook(hook)
+
+
+def test_penalty_start_zero_is_the_old_behavior(model_dir, tok):
+    model, _ = load_exported(model_dir)
+    idx = torch.tensor([render_for_reply(tok, [{"role": "user", "content": "Hello hello hello!"}])])
+    torch.manual_seed(3)
+    a = model.generate(idx, 12, temperature=0.8, top_k=20, repetition_penalty=1.4)
+    torch.manual_seed(3)
+    b = model.generate(idx, 12, temperature=0.8, top_k=20, repetition_penalty=1.4, penalty_start=0)
+    assert torch.equal(a, b)
+    # And 0 really penalizes the prompt: a prompt token at logit 10 vs a new token at 9.
+    prompt_token = idx[0, 3].item()
+    new_token = next(t for t in range(300, tok.vocab_size) if t not in idx[0].tolist())
+    force_logits(model, {prompt_token: 10.0, new_token: 9.0})
+    out = model.generate(idx, 1, temperature=0, repetition_penalty=2.0)       # 10 / 2 = 5 < 9
+    assert out[0, -1].item() == new_token
+
+
+def test_penalty_start_skips_the_prefix(model_dir, tok):
+    model, _ = load_exported(model_dir)
+    idx = torch.tensor([render_for_reply(tok, [{"role": "user", "content": "Behold the moon!"}])])
+    prompt_token = idx[0, 3].item()           # sits at position 3 (and maybe later)
+    last_seen = max(i for i, t in enumerate(idx[0].tolist()) if t == prompt_token)
+    new_token = next(t for t in range(300, tok.vocab_size) if t not in idx[0].tolist())
+    force_logits(model, {prompt_token: 10.0, new_token: 9.0})
+
+    # Every occurrence is before penalty_start: not penalized, 10 wins.
+    out = model.generate(idx, 1, temperature=0, repetition_penalty=2.0, penalty_start=last_seen + 1)
+    assert out[0, -1].item() == prompt_token
+    # Once the model writes it itself (position >= penalty_start), it IS penalized.
+    out = model.generate(idx, 2, temperature=0, repetition_penalty=2.0, penalty_start=last_seen + 1)
+    assert out[0, -2].item() == prompt_token and out[0, -1].item() == new_token
+
+
+def test_server_does_not_penalize_the_persona_prefix(client, monkeypatch):
+    model = client.app.state.model
+    seen = {}
+    original = model.generate_stream
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model, "generate_stream", spy)
+    cid = client.post("/api/conversations", json={"persona_id": "assistant"}).json()["id"]
+    with client.stream("POST", f"/api/conversations/{cid}/messages",
+                       json={"content": "Hi", "max_new_tokens": 2}) as r:
+        read_events(r)
+    meta = client.get(f"/api/conversations/{cid}").json()["messages"][-1]["meta"]
+    assert seen["penalty_start"] == meta["prompt"]["prefix_tokens"] > 0
+    assert seen["repetition_penalty"] == 1.15
+
+
+# ---------------------------------------------------------------- int8 + export files (A2, A3)
+def test_int8_quantization(model_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_DIR", model_dir)
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("QUANTIZE", "int8")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "chats.db"))
+    from server.app import create_app
+
+    with TestClient(create_app()) as c:
+        info = c.get("/api/info").json()
+        assert info["quantize"] == "int8"
+        float_model, _ = load_exported(model_dir)
+        assert info["parameters"] == float_model.num_params()     # counted before quantizing
+        fc = c.app.state.model.blocks[0].mlp.fc
+        assert isinstance(fc, torch.ao.nn.quantized.dynamic.Linear)
+        assert fc.weight().dtype == torch.qint8
+        cid = c.post("/api/conversations", json={}).json()["id"]
+        with c.stream("POST", f"/api/conversations/{cid}/messages",
+                      json={"content": "Hi", "max_new_tokens": 3}) as r:
+            assert read_events(r)[-1]["type"] == "done"
+
+
+def test_info_reports_no_quantization_by_default(client):
+    assert client.get("/api/info").json()["quantize"] == "none"
+
+
+def test_exported_files_are_world_readable(model_dir):
+    import os
+    import stat
+
+    for name in ("model.safetensors", "config.json", "tokenizer.json"):
+        mode = stat.S_IMODE(os.stat(os.path.join(model_dir, name)).st_mode)
+        assert mode == 0o644, (name, oct(mode))

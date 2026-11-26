@@ -41,6 +41,10 @@ def save_exported(state, config, tokenizer_path, folder):
     with open(os.path.join(folder, "config.json"), "w") as f:
         json.dump(config, f, indent=2)
     shutil.copy(tokenizer_path, os.path.join(folder, "tokenizer.json"))
+    # safetensors writes its file as owner-only (0o600); make all three readable
+    # by everyone, e.g. by a different user inside a Docker container.
+    for name in ("model.safetensors", "config.json", "tokenizer.json"):
+        os.chmod(os.path.join(folder, name), 0o644)
     return sum(v.numel() for v in state.values())
 
 

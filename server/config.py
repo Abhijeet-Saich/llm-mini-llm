@@ -9,6 +9,7 @@ class Settings:
     model_dir: str | None      # local exported folder; wins over model_repo
     model_repo: str | None     # Hugging Face repo id, e.g. "<user>/mini-llm-1b-chat"
     device: str                # "auto", "cpu" or "cuda"
+    quantize: str              # "none" or "int8" (dynamic int8 Linear layers, CPU only)
     db_path: str
     max_new_tokens: int
     max_history_messages: int
@@ -20,11 +21,15 @@ def load_settings() -> Settings:
     db_path = os.environ.get("DB_PATH", "./app_data/chats.db")
     folder = os.path.dirname(os.path.abspath(db_path))
     os.makedirs(folder, exist_ok=True)
+    quantize = os.environ.get("QUANTIZE", "none")
+    if quantize not in ("none", "int8"):
+        raise ValueError(f"QUANTIZE must be none or int8, not {quantize!r}")
     origins = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000")
     return Settings(
         model_dir=os.environ.get("MODEL_DIR") or None,
         model_repo=os.environ.get("MODEL_REPO") or None,
         device=os.environ.get("DEVICE", "auto"),
+        quantize=quantize,
         db_path=db_path,
         max_new_tokens=int(os.environ.get("MAX_NEW_TOKENS", "300")),
         max_history_messages=int(os.environ.get("MAX_HISTORY_MESSAGES", "8")),

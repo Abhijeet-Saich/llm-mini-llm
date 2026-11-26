@@ -33,8 +33,16 @@ MODEL_FILES = ["model.safetensors", "config.json", "tokenizer.json"]
 TITLE_CHARS = 40
 
 
+def quantize_int8(model):
+    """Dynamic int8 quantization of every Linear layer (CPU only): weights are
+    stored as int8, activations are quantized on the fly. Roughly 4x less memory
+    for those weights and usually faster matrix multiplies on CPU, at a small
+    cost in accuracy. The embedding tables stay float32."""
+    return torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
+
+
 def load_model(settings):
-    """Returns (model, tokenizer, device, source) from MODEL_DIR or MODEL_REPO."""
+    """Returns (model, tokenizer, device, source, quantize) from MODEL_DIR or MODEL_REPO."""
     if settings.model_dir:
         folder, source = settings.model_dir, f"local:{settings.model_dir}"
     elif settings.model_repo:
@@ -49,7 +57,15 @@ def load_model(settings):
     # The weights are stored in bfloat16: keep that on a GPU, use float32 on CPU.
     dtype = torch.bfloat16 if device == "cuda" else torch.float32
     model, tok = load_exported(folder, device=device, dtype=dtype)
-    return model, tok, device, source
+    # Count now: quantized Linear weights are no longer nn.Parameters.
+    model.n_params = model.num_params()
+    quantize = "none"
+    if settings.quantize == "int8":
+        if device == "cpu":
+            model, quantize = quantize_int8(model), "int8"
+        else:
+            print("QUANTIZE=int8 only applies on CPU; ignoring it on", device, flush=True)
+    return model, tok, device, source, quantize
 
 
 # ---------------------------------------------------------------- request bodies
@@ -122,12 +138,13 @@ def create_app():
         s = load_settings()
         db.init_db(s.db_path)
         t0 = time.time()
-        model, tok, device, source = load_model(s)
-        print(f"loaded {source}: {model.num_params():,} parameters on {device} "
-              f"({time.time() - t0:.0f}s)", flush=True)
+        model, tok, device, source, quantize = load_model(s)
+        print(f"loaded {source}: {model.n_params:,} parameters on {device}, "
+              f"quantize={quantize} ({time.time() - t0:.0f}s)", flush=True)
         app.state.settings = s
         app.state.model, app.state.tok = model, tok
         app.state.device, app.state.source = device, source
+        app.state.quantize = quantize
         app.state.guard = load_guard()
         app.state.lock = threading.Lock()      # one generation at a time
         yield
@@ -154,12 +171,13 @@ def create_app():
         st = request.app.state
         cfg = st.model.config
         return {
-            "parameters": st.model.num_params(),
+            "parameters": st.model.n_params,
             "context_length": cfg.block_size,
             "config": {"n_layer": cfg.n_layer, "n_head": cfg.n_head, "n_embd": cfg.n_embd,
                        "vocab_size": cfg.vocab_size},
             "device": st.device,
             "dtype": str(next(st.model.parameters()).dtype).removeprefix("torch."),
+            "quantize": st.quantize,
             "guard": st.guard.name,
             "model_source": st.source,
             "max_new_tokens": st.settings.max_new_tokens,
@@ -287,7 +305,9 @@ def reply_stream(st, convo, user_msg_id, messages, body):
             try:
                 for next_id in model.generate_stream(
                         idx, room, temperature=body.temperature, top_k=body.top_k or None,
-                        stop_token=stop, repetition_penalty=body.repetition_penalty):
+                        stop_token=stop, repetition_penalty=body.repetition_penalty,
+                        # Don't penalize words from the persona's examples.
+                        penalty_start=stats["prefix_tokens"]):
                     token = next_id.item()
                     if token == stop:
                         break
