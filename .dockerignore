@@ -1,0 +1,16 @@
+# Only minillm/ and server/ go into the api image; keep everything big or
+# private out of the build context.
+.git
+.venv
+**/__pycache__
+**/*.pyc
+.pytest_cache
+checkpoints
+export
+data/fineweb*
+app_data
+results
+assets
+web/node_modules
+web/dist
+.env

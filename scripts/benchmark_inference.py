@@ -5,22 +5,27 @@ int8 quantization?
 Run from the mini-llm/ root:
     python -m scripts.benchmark_inference --model-dir export/mini-llm-1b-chat
     python -m scripts.benchmark_inference --model-dir export/mini-llm-1b-chat --quantize int8
+    python -m scripts.benchmark_inference --model-dir export/mini-llm-1b-chat --quantize int8-keephead
 
 For each of 3 fixed prompts: generate 100 tokens greedily (temperature 0, no
 stop token, so every run does the same amount of work), then print tokens/sec,
-peak RAM and the first 40 generated tokens. --save-ids writes the generated ids
+peak RAM, steady-state RAM (after loading and warm-up) and the first 40 tokens. --save-ids writes the generated ids
 to a JSON file so two runs can be compared token by token.
 """
 
 import argparse
+import gc
 import json
+import os
 import resource
+import subprocess
 import sys
 import time
 
 import torch
 
 from minillm.chat_format import render_for_reply
+from minillm.quantize import MODES, quantize_model
 from minillm.weights import load_exported
 
 PROMPTS = [
@@ -36,10 +41,17 @@ def peak_ram_gb():
     return peak / 1e9 if sys.platform == "darwin" else peak * 1024 / 1e9
 
 
+def current_rss_gb():
+    """Resident memory right now (ps reports kilobytes on macOS and Linux)."""
+    out = subprocess.run(["ps", "-o", "rss=", "-p", str(os.getpid())],
+                         capture_output=True, text=True, check=True).stdout
+    return int(out.strip()) * 1024 / 1e9
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", required=True)
-    p.add_argument("--quantize", choices=["none", "int8"], default="none")
+    p.add_argument("--quantize", choices=MODES, default="none")
     p.add_argument("--new-tokens", type=int, default=100)
     p.add_argument("--threads", type=int, default=0, help="torch threads; 0 = PyTorch's default")
     p.add_argument("--save-ids", help="write the generated token ids to this JSON file")
@@ -49,14 +61,17 @@ def main():
         torch.set_num_threads(args.threads)
     t0 = time.time()
     model, tok = load_exported(args.model_dir)
-    if args.quantize == "int8":
-        model = torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
-    print(f"loaded {args.model_dir} (quantize={args.quantize}) in {time.time() - t0:.1f}s, "
+    model = quantize_model(model, args.quantize)
+    load_seconds = time.time() - t0
+    print(f"loaded {args.model_dir} (quantize={args.quantize}) in {load_seconds:.1f}s, "
           f"{torch.get_num_threads()} threads")
 
     # Warm-up: the first call pays one-time costs (memory allocation, kernel setup).
     warm = torch.tensor([render_for_reply(tok, [{"role": "user", "content": "Hi"}])])
     model.generate(warm, 5, temperature=0)
+    gc.collect()
+    steady_rss = current_rss_gb()
+    print(f"steady-state RSS after load + warm-up: {steady_rss:.2f} GB")
 
     results, total_tokens, total_time = [], 0, 0.0
     for prompt in PROMPTS:
@@ -76,7 +91,8 @@ def main():
     if args.save_ids:
         with open(args.save_ids, "w") as f:
             json.dump({"quantize": args.quantize, "results": results,
-                       "tokens_per_sec": total_tokens / total_time, "peak_ram_gb": peak_ram_gb()}, f)
+                       "tokens_per_sec": total_tokens / total_time, "peak_ram_gb": peak_ram_gb(),
+                       "steady_rss_gb": steady_rss, "load_seconds": load_seconds}, f)
 
 
 if __name__ == "__main__":

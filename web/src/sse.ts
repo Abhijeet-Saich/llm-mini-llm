@@ -1,7 +1,7 @@
 // Streaming a reply: POST the message, then read Server-Sent Events from the
 // response body as they arrive. (EventSource can't POST, so this uses fetch.)
 
-import { ApiError, NetworkError, errorMessage, isGatewayError, url } from "./api";
+import { NetworkError, apiError, isUnreachable, url } from "./api";
 import type { BlockedEvent, DoneEvent, MessageBody, StreamEvent } from "./types";
 
 /**
@@ -74,7 +74,8 @@ export interface StreamHandlers {
  * Send a message and stream the reply. Resolves when the stream ends.
  * Aborting `signal` stops reading and closes the connection (the server then
  * saves whatever it had generated); the promise rejects with an AbortError.
- * Network/HTTP failures reject with NetworkError/ApiError.
+ * Network/HTTP failures reject with NetworkError/ApiError (a 503 with
+ * modelStatus set = the model isn't ready yet).
  */
 export async function streamMessage(
   conversationId: string,
@@ -94,8 +95,8 @@ export async function streamMessage(
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new NetworkError();
   }
-  if (isGatewayError(res.status)) throw new NetworkError();
-  if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+  if (isUnreachable(res)) throw new NetworkError();
+  if (!res.ok) throw await apiError(res);
   if (!res.body) throw new NetworkError("The server sent no reply stream");
 
   const parser = new SSEParser((event) => {

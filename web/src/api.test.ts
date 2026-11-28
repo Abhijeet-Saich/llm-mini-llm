@@ -38,6 +38,16 @@ describe("api errors", () => {
     await expect(api.health()).rejects.toBeInstanceOf(NetworkError);
   });
 
+  it("the API's own 503 (model not ready) is an ApiError, not 'unreachable'", async () => {
+    fakeFetch(new Response(JSON.stringify({ detail: "The model is still loading." }), {
+      status: 503, headers: { "X-Model-Status": "loading" },
+    }));
+    const err = await api.tokenize("hi").catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).modelStatus).toBe("loading");
+    expect((err as ApiError).message).toBe("The model is still loading.");
+  });
+
   it("a FastAPI error -> ApiError with its detail and status", async () => {
     fakeFetch(new Response(JSON.stringify({ detail: "conversation not found" }), { status: 404 }));
     const err = await api.getConversation("x").catch((e: unknown) => e);

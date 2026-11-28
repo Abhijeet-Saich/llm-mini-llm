@@ -3,13 +3,16 @@
 import os
 from dataclasses import dataclass
 
+from minillm.quantize import MODES
+
 
 @dataclass
 class Settings:
     model_dir: str | None      # local exported folder; wins over model_repo
     model_repo: str | None     # Hugging Face repo id, e.g. "<user>/mini-llm-1b-chat"
     device: str                # "auto", "cpu" or "cuda"
-    quantize: str              # "none" or "int8" (dynamic int8 Linear layers, CPU only)
+    quantize: str              # "none", "int8" or "int8-keephead" (see minillm/quantize.py; CPU only)
+    torch_threads: int         # CPU threads for PyTorch (TORCH_THREADS; "auto" = see below)
     db_path: str
     max_new_tokens: int
     max_history_messages: int
@@ -22,19 +25,36 @@ def load_settings() -> Settings:
     folder = os.path.dirname(os.path.abspath(db_path))
     os.makedirs(folder, exist_ok=True)
     quantize = os.environ.get("QUANTIZE", "none")
-    if quantize not in ("none", "int8"):
-        raise ValueError(f"QUANTIZE must be none or int8, not {quantize!r}")
+    if quantize not in MODES:
+        raise ValueError(f"QUANTIZE must be one of {', '.join(MODES)}, not {quantize!r}")
     origins = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000")
     return Settings(
         model_dir=os.environ.get("MODEL_DIR") or None,
         model_repo=os.environ.get("MODEL_REPO") or None,
         device=os.environ.get("DEVICE", "auto"),
         quantize=quantize,
+        torch_threads=resolve_threads(os.environ.get("TORCH_THREADS", "auto")),
         db_path=db_path,
         max_new_tokens=int(os.environ.get("MAX_NEW_TOKENS", "300")),
         max_history_messages=int(os.environ.get("MAX_HISTORY_MESSAGES", "8")),
         cors_origins=[o.strip() for o in origins.split(",") if o.strip()],
     )
+
+
+def resolve_threads(setting: str) -> int:
+    """TORCH_THREADS: a number, or "auto" = half the visible CPUs.
+
+    Generating is limited by memory bandwidth, and hyperthreads (2 logical CPUs
+    per core) just compete for it: on an 8-core/16-thread CPU, 16 threads gave
+    9.7 tokens/s and 8 gave 17. Inside Docker Desktop's VM every logical CPU looks
+    like a separate core, so the real core count can't be detected; "auto"
+    assumes 2 threads per core."""
+    if setting.strip().lower() in ("", "auto"):
+        return max(1, (os.cpu_count() or 2) // 2)
+    n = int(setting)
+    if n < 1:
+        raise ValueError(f"TORCH_THREADS must be a positive number or auto, not {setting!r}")
+    return n
 
 
 def resolve_device(setting: str) -> str:

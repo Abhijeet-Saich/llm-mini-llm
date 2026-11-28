@@ -5,12 +5,13 @@ The chat API. Run from the mini-llm/ root:
 or, downloading the model from Hugging Face (cached after the first time):
     MODEL_REPO=<user>/mini-llm-1b-chat uvicorn server.app:app --port 8000
 
-Other settings: see server/config.py. The model is loaded once, at startup.
+Other settings: see server/config.py. The server starts answering at once and
+loads (or downloads) the model in a background thread: /api/health reports the
+progress, and the endpoints that need the model answer 503 until it is ready.
 Replies stream as Server-Sent Events: one `data: <json>` line per event.
 """
 
 import json
-import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -22,50 +23,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from minillm.weights import load_exported
-from server import db
-from server.config import load_settings, resolve_device
+from server import db, model_loader
+from server.config import load_settings
 from server.guardrails import load_guard
 from server.personas import DEFAULT_PERSONA, PERSONAS, get_persona
 from server.prompting import build_prompt
 
-MODEL_FILES = ["model.safetensors", "config.json", "tokenizer.json"]
 TITLE_CHARS = 40
-
-
-def quantize_int8(model):
-    """Dynamic int8 quantization of every Linear layer (CPU only): weights are
-    stored as int8, activations are quantized on the fly. Roughly 4x less memory
-    for those weights and usually faster matrix multiplies on CPU, at a small
-    cost in accuracy. The embedding tables stay float32."""
-    return torch.ao.quantization.quantize_dynamic(model, {torch.nn.Linear}, dtype=torch.qint8)
-
-
-def load_model(settings):
-    """Returns (model, tokenizer, device, source, quantize) from MODEL_DIR or MODEL_REPO."""
-    if settings.model_dir:
-        folder, source = settings.model_dir, f"local:{settings.model_dir}"
-    elif settings.model_repo:
-        from huggingface_hub import hf_hub_download
-
-        # Each file lands in the normal HF cache, all in the same snapshot folder.
-        paths = [hf_hub_download(settings.model_repo, name) for name in MODEL_FILES]
-        folder, source = os.path.dirname(paths[0]), f"hf:{settings.model_repo}"
-    else:
-        raise RuntimeError("set MODEL_DIR (an exported folder) or MODEL_REPO (a Hugging Face repo id)")
-    device = resolve_device(settings.device)
-    # The weights are stored in bfloat16: keep that on a GPU, use float32 on CPU.
-    dtype = torch.bfloat16 if device == "cuda" else torch.float32
-    model, tok = load_exported(folder, device=device, dtype=dtype)
-    # Count now: quantized Linear weights are no longer nn.Parameters.
-    model.n_params = model.num_params()
-    quantize = "none"
-    if settings.quantize == "int8":
-        if device == "cpu":
-            model, quantize = quantize_int8(model), "int8"
-        else:
-            print("QUANTIZE=int8 only applies on CPU; ignoring it on", device, flush=True)
-    return model, tok, device, source, quantize
 
 
 # ---------------------------------------------------------------- request bodies
@@ -137,25 +101,33 @@ def create_app():
     async def lifespan(app):
         s = load_settings()
         db.init_db(s.db_path)
-        t0 = time.time()
-        model, tok, device, source, quantize = load_model(s)
-        print(f"loaded {source}: {model.n_params:,} parameters on {device}, "
-              f"quantize={quantize} ({time.time() - t0:.0f}s)", flush=True)
         app.state.settings = s
-        app.state.model, app.state.tok = model, tok
-        app.state.device, app.state.source = device, source
-        app.state.quantize = quantize
         app.state.guard = load_guard()
         app.state.lock = threading.Lock()      # one generation at a time
+        app.state.holder = model_loader.ModelHolder()
+        # Don't wait for the model: start serving now, load it in the background.
+        model_loader.start_loading(app.state.holder, s)
         yield
 
     app = FastAPI(title="mini-llm", lifespan=lifespan)
     # Read the origins now (before startup) because middleware must be added up front.
     app.add_middleware(CORSMiddleware, allow_origins=load_settings().cors_origins,
-                       allow_methods=["*"], allow_headers=["*"])
+                       allow_methods=["*"], allow_headers=["*"],
+                       expose_headers=["X-Model-Status"])
 
     def conn(request: Request):
         return db.connect(request.app.state.settings.db_path)
+
+    def require_model(request: Request):
+        """The model, or a 503 that says why it isn't available yet."""
+        holder = request.app.state.holder
+        if holder.ready:
+            return holder
+        message = {
+            "downloading": "The model is still downloading (first start only). Try again in a minute.",
+            "loading": "The model is still loading. Try again in a few seconds.",
+        }.get(holder.status, f"The model failed to load: {holder.detail}")
+        raise HTTPException(503, message, headers={"X-Model-Status": holder.status})
 
     def require_persona(persona_id):
         if get_persona(persona_id) is None:
@@ -163,23 +135,26 @@ def create_app():
 
     # ------------------------------------------------------------ info
     @app.get("/api/health")
-    def health():
-        return {"ok": True}
+    def health(request: Request):
+        return request.app.state.holder.health()
 
     @app.get("/api/info")
     def info(request: Request):
         st = request.app.state
-        cfg = st.model.config
+        m = require_model(request)
+        cfg = m.model.config
         return {
-            "parameters": st.model.n_params,
+            "parameters": m.n_params,
             "context_length": cfg.block_size,
             "config": {"n_layer": cfg.n_layer, "n_head": cfg.n_head, "n_embd": cfg.n_embd,
                        "vocab_size": cfg.vocab_size},
-            "device": st.device,
-            "dtype": str(next(st.model.parameters()).dtype).removeprefix("torch."),
-            "quantize": st.quantize,
+            "device": m.device,
+            "dtype": str(next(m.model.parameters()).dtype).removeprefix("torch."),
+            "quantize": m.quantize,
             "guard": st.guard.name,
-            "model_source": st.source,
+            "model_source": m.source,
+            "load_seconds": m.load_seconds,
+            "threads": m.threads,
             "max_new_tokens": st.settings.max_new_tokens,
             "max_history_messages": st.settings.max_history_messages,
         }
@@ -190,9 +165,13 @@ def create_app():
 
     @app.post("/api/tokenize")
     def tokenize(body: TokenizeBody, request: Request):
-        tok = request.app.state.tok
+        tok = require_model(request).tok
         ids = tok.encode(body.text, allow_special=False)
-        return [{"id": i, "text": tok.decode([i])} for i in ids]
+        # bytes_hex: the raw bytes behind each token. A token can be part of a
+        # multi-byte character (e.g. 1 of the 4 bytes of an emoji); then `text`
+        # alone shows "\ufffd", and the hex says which bytes it is.
+        return [{"id": i, "text": tok.decode([i]), "bytes_hex": token_bytes(tok, i).hex(" ")}
+                for i in ids]
 
     # ------------------------------------------------------------ conversations
     @app.get("/api/conversations")
@@ -241,6 +220,7 @@ def create_app():
     @app.post("/api/conversations/{cid}/messages")
     def send_message(cid: str, body: NewMessage, request: Request):
         st = request.app.state
+        require_model(request)                 # before saving anything
         # Save the user's message first, so it's kept whatever happens next.
         with conn(request) as c:
             convo = db.get_conversation(c, cid)
@@ -256,6 +236,12 @@ def create_app():
     return app
 
 
+def token_bytes(tok, token_id):
+    """The bytes a token id stands for (special tokens: their name, as UTF-8)."""
+    raw = tok.vocab.get(token_id)
+    return raw if raw is not None else tok.decode([token_id]).encode("utf-8")
+
+
 def usable(m):
     """Messages that go into the prompt: not blocked, not empty."""
     return m["content"].strip() and not (m["meta"] or {}).get("blocked")
@@ -265,7 +251,7 @@ def reply_stream(st, convo, user_msg_id, messages, body):
     """Generator of SSE lines. The assistant message is saved in `finally`, so it
     is stored even if the client disconnects halfway (Python closes the generator,
     which runs the finally block)."""
-    s, model, tok = st.settings, st.model, st.tok
+    s, model, tok = st.settings, st.holder.model, st.holder.tok
     stop = tok.special["<|assistant_end|>"]
     block_size = model.config.block_size
     history = [{"role": m["role"], "content": m["content"]} for m in messages if usable(m)]
@@ -298,7 +284,7 @@ def reply_stream(st, convo, user_msg_id, messages, body):
             yield sse({"type": "error", "message": error})
             return
 
-        idx = torch.tensor([ids], device=st.device)
+        idx = torch.tensor([ids], device=st.holder.device)
         with st.lock:                           # other requests wait here
             started = True
             t0 = time.time()

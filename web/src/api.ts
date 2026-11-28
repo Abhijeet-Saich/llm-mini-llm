@@ -4,6 +4,7 @@ import type {
   Conversation,
   ConversationPatch,
   ConversationWithMessages,
+  Health,
   ModelInfo,
   NewConversation,
   Persona,
@@ -16,10 +17,13 @@ export const API_BASE: string = import.meta.env.VITE_API_BASE ?? "";
 /** The server answered, but with an error status. */
 export class ApiError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  /** Set when the API refused because the model isn't ready yet (503). */
+  readonly modelStatus: string | null;
+  constructor(status: number, message: string, modelStatus: string | null = null) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.modelStatus = modelStatus;
   }
 }
 
@@ -31,10 +35,16 @@ export class NetworkError extends Error {
   }
 }
 
-/** A proxy in front of the API (Vite in development, or a reverse proxy) answers
- * 502/503/504 when the API behind it is down: that means "unreachable" too. */
-export function isGatewayError(status: number): boolean {
-  return status === 502 || status === 503 || status === 504;
+/** A proxy in front of the API (Vite in development, nginx in Docker) answers
+ * 502/503/504 when the API behind it is down: that means "unreachable" too.
+ * The API's OWN 503 ("model not ready") carries an X-Model-Status header. */
+export function isUnreachable(res: Response): boolean {
+  return [502, 503, 504].includes(res.status) && !res.headers.has("X-Model-Status");
+}
+
+/** Turn an error response into an ApiError. */
+export async function apiError(res: Response): Promise<ApiError> {
+  return new ApiError(res.status, await errorMessage(res), res.headers.get("X-Model-Status"));
 }
 
 export function url(path: string): string {
@@ -71,15 +81,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     if (e instanceof DOMException && e.name === "AbortError") throw e;
     throw new NetworkError();
   }
-  if (isGatewayError(res.status)) throw new NetworkError();
-  if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+  if (isUnreachable(res)) throw new NetworkError();
+  if (!res.ok) throw await apiError(res);
   return (await res.json()) as T;
 }
 
 const json = (body: unknown): RequestInit => ({ body: JSON.stringify(body) });
 
 export const api = {
-  health: () => request<{ ok: boolean }>("/api/health"),
+  health: () => request<Health>("/api/health"),
   info: () => request<ModelInfo>("/api/info"),
   personas: () => request<Persona[]>("/api/personas"),
   tokenize: (text: string, signal?: AbortSignal) =>

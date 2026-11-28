@@ -127,7 +127,8 @@ function ModelFacts({ info }: { info: ModelInfo | null }) {
     ["Layers × heads × width", `${info.config.n_layer} × ${info.config.n_head} × ${info.config.n_embd}`],
     ["Vocabulary", info.config.vocab_size.toLocaleString()],
     ["Context", `${info.context_length} tokens`],
-    ["Device", `${info.device} · ${info.dtype}${info.quantize !== "none" ? ` · ${info.quantize}` : ""}`],
+    ["Device", `${info.device} · ${info.dtype}${info.quantize !== "none" ? ` · ${info.quantize}` : ""}`
+      + (info.threads ? ` · ${info.threads} threads` : "")],
     ["Guardrails", info.guard],
     ["Source", info.model_source],
   ];
@@ -201,11 +202,19 @@ function TokenView({ text }: { text: string }) {
         <p className="hint">Type in the message box to see how the model splits it.</p>
       ) : (
         <div className="chips">
-          {tokens.map((t, i) => (
+          {tokens.map((t, i) => (t.text.includes("\ufffd") ? (
+            // Byte-level BPE: an emoji or accented letter can be split into
+            // several tokens that are each only PART of the character.
+            <span key={i} className="chip partial"
+                  title={`token id ${t.id}: bytes ${t.bytes_hex}. Part of a multi-byte character; `
+                    + "it only becomes a character together with its neighbouring tokens."}>
+              {t.bytes_hex}
+            </span>
+          ) : (
             <span key={i} className={`chip c${i % 6}`} title={`token id ${t.id}`}>
               {visible(t.text)}
             </span>
-          ))}
+          )))}
         </div>
       )}
     </div>

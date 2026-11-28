@@ -7,8 +7,10 @@ import { SettingsDrawer } from "./components/SettingsDrawer";
 import { Sidebar } from "./components/Sidebar";
 import { usePrefs } from "./prefs";
 import { suggestionsFor } from "./suggestions";
-import type { Conversation, ModelInfo, Persona } from "./types";
+import type { Conversation, Health, ModelInfo, Persona } from "./types";
 import { useChat } from "./useChat";
+
+const HEALTH_POLL_MS = 3000;
 
 // The open chat is kept in the address (#/c/<id>), so reload and back/forward work.
 const idFromHash = (): string | null => {
@@ -22,6 +24,7 @@ export function App() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(idFromHash);
   const [backendDown, setBackendDown] = useState(false);
+  const [health, setHealth] = useState<Health | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
   const [prefs, setPrefs] = usePrefs();
@@ -35,22 +38,41 @@ export function App() {
     api.listConversations().then(setConversations).catch(fail);
   }, [fail]);
 
+  // Model info needs the model; everything else works while it is still loading.
+  const checkHealth = useCallback(async () => {
+    const h = await api.health();
+    setHealth(h);
+    if (h.model === "ready") setInfo(await api.info());
+    return h;
+  }, []);
+
   const init = useCallback(async () => {
     try {
-      const [p, i, c] = await Promise.all([api.personas(), api.info(), api.listConversations()]);
+      const [p, c] = await Promise.all([api.personas(), api.listConversations()]);
       setPersonas(p);
-      setInfo(i);
       setConversations(c);
       setBackendDown(false);
       setNotice(null);
+      await checkHealth();
     } catch (e) {
       fail(e);
     }
-  }, [fail]);
+  }, [fail, checkHealth]);
 
   useEffect(() => {
     void init();
   }, [init]);
+
+  // Until the model is ready (first start: downloading it), ask again every 3 s.
+  const modelStatus = health?.model;
+  useEffect(() => {
+    if (backendDown || !modelStatus || modelStatus === "ready" || modelStatus === "error") return;
+    const timer = setInterval(() => {
+      checkHealth().catch(fail);
+    }, HEALTH_POLL_MS);
+    return () => clearInterval(timer);
+  }, [backendDown, modelStatus, checkHealth, fail]);
+  const modelReady = modelStatus === "ready";
 
   useEffect(() => {
     const onHash = () => setSelectedId(idFromHash());
@@ -58,10 +80,10 @@ export function App() {
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
-  const select = (id: string | null) => {
+  const select = useCallback((id: string | null) => {
     window.location.hash = id ? `/c/${id}` : "";
     setSelectedId(id);
-  };
+  }, []);
 
   const chat = useChat(selectedId, info?.context_length ?? 1024, refreshList);
   const { conversation, setConversation } = chat;
@@ -80,7 +102,7 @@ export function App() {
     } else {
       setNotice(`Couldn't open that chat: ${err.message}`);
     }
-  }, [chat.loadError, selectedId]);
+  }, [chat.loadError, selectedId, select]);
 
   const patchConversation = async (id: string, patch: Parameters<typeof api.updateConversation>[1]) => {
     try {
@@ -135,11 +157,14 @@ export function App() {
       <main className="main">
         {backendDown && (
           <div className="banner error" role="alert">
-            <span>Can't reach the model server. Is it running on port 8000?</span>
+            <span>Can't reach the chat server. Check that it is running, then retry.</span>
             <button type="button" className="button small" onClick={() => void init().then(() => chat.reload())}>
               Retry
             </button>
           </div>
+        )}
+        {!backendDown && health && !modelReady && (
+          <ModelBanner health={health} onRetry={() => void checkHealth().catch(fail)} />
         )}
         {notice && !backendDown && (
           <div className="banner warn" role="status">
@@ -186,7 +211,7 @@ export function App() {
               persona={persona}
               suggestions={suggestionsFor(conversation.persona_id)}
               onSuggestion={send}
-              disabled={chat.streaming || backendDown}
+              disabled={chat.streaming || backendDown || !modelReady}
             />
           ) : selectedId && chat.loading ? (
             <p className="muted center">Loading…</p>
@@ -201,8 +226,9 @@ export function App() {
           onSend={() => send(draft)}
           onStop={chat.stop}
           streaming={chat.streaming}
-          disabled={!conversation || backendDown}
-          disabledReason={backendDown ? "Waiting for the model server…" : undefined}
+          disabled={!conversation || backendDown || !modelReady}
+          disabledReason={backendDown ? "Waiting for the chat server…"
+            : !modelReady && conversation ? "Waiting for the model to load…" : undefined}
         />
       </main>
 
@@ -241,6 +267,44 @@ function Welcome({ personas, onCreate, disabled }: {
           </button>
         ))}
       </div>
+    </div>
+  );
+}
+
+/** First start: the model downloads (≈1.9 GB) and loads in the background. */
+function ModelBanner({ health, onRetry }: { health: Health; onRetry: () => void }) {
+  if (health.model === "error") {
+    return (
+      <div className="banner error" role="alert">
+        <span>The model failed to load: {health.detail ?? "unknown error"}. Check the server logs.</span>
+        <button type="button" className="button small" onClick={onRetry}>Check again</button>
+      </div>
+    );
+  }
+  let text = "Loading the model… (usually under a minute)";
+  let pct: number | null = null;
+  if (health.model === "downloading") {
+    const total = health.total_bytes ?? null;
+    const size = total ? `${(total / 1e9).toFixed(1)} GB` : "1.9 GB";
+    text = `Downloading the model (≈${size}, first start only)…`;
+    if (total && health.downloaded_bytes !== undefined) {
+      pct = Math.min(100, Math.round((health.downloaded_bytes / total) * 100));
+    }
+  }
+  return (
+    <div className="banner info" role="status" aria-live="polite">
+      <span className="spinner" aria-hidden="true" />
+      <span className="banner-text">
+        {text}
+        {pct !== null && <strong> {pct}%</strong>}
+        <span className="muted"> You can browse your chats meanwhile.</span>
+      </span>
+      {pct !== null && (
+        <div className="download-bar" role="progressbar" aria-label="Model download" aria-valuemin={0}
+             aria-valuemax={100} aria-valuenow={pct}>
+          <div style={{ width: `${pct}%` }} />
+        </div>
+      )}
     </div>
   );
 }

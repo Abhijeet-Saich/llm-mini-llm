@@ -1,0 +1,37 @@
+# git clone … && cd mini-llm && docker compose up
+# then open http://localhost:3000  (first start downloads the model, ~1.9 GB)
+#
+# Settings: copy .env.example to .env and edit (all optional).
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    image: mini-llm-api
+    environment:
+      MODEL_REPO: ${MODEL_REPO:-coder-of-cosmos/mini-llm-1b-chat}
+      QUANTIZE: ${QUANTIZE:-int8-keephead}
+      MAX_NEW_TOKENS: ${MAX_NEW_TOKENS:-300}
+      TORCH_THREADS: ${TORCH_THREADS:-auto}
+    env_file:
+      - path: .env          # e.g. HF_TOKEN for faster downloads; optional
+        required: false
+    volumes:
+      - hf-cache:/cache     # the downloaded model: survives rebuilds, downloaded once
+      - app-data:/data      # chats.db: your conversations
+    restart: unless-stopped
+    # Not published: only the web container talks to it (http://api:8000).
+
+  web:
+    build: ./web
+    image: mini-llm-web
+    ports:
+      - "${WEB_PORT:-3000}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  hf-cache:
+  app-data:

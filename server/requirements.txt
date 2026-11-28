@@ -1,10 +1,9 @@
-# Server dependencies. torch is NOT listed: install it separately, matching your
-# machine (CPU-only wheel, CUDA wheel, or torch==2.2.2 on an Intel Mac), e.g.
-#   pip install torch --index-url https://download.pytorch.org/whl/cpu
+# Server runtime dependencies (installed in the Docker image).
+# torch is NOT listed: install it separately, matching your machine, e.g.
+#   pip install torch --index-url https://download.pytorch.org/whl/cpu   (CPU-only)
+# (the local Intel-Mac venv uses torch==2.2.2 with "numpy<2")
 fastapi
 uvicorn
 safetensors
 huggingface_hub
 regex
-pytest
-httpx

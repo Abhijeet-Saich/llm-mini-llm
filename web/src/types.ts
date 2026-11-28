@@ -1,5 +1,15 @@
 // Shapes of what server/app.py sends and receives.
 
+export type ModelStatus = "downloading" | "loading" | "ready" | "error";
+
+export interface Health {
+  ok: boolean;
+  model: ModelStatus;
+  detail: string | null;
+  downloaded_bytes?: number;
+  total_bytes?: number | null;
+}
+
 export interface ModelInfo {
   parameters: number;
   context_length: number;
@@ -11,6 +21,8 @@ export interface ModelInfo {
   model_source: string;
   max_new_tokens: number;
   max_history_messages: number;
+  load_seconds: number | null;
+  threads: number | null;
 }
 
 export interface Persona {
@@ -23,6 +35,8 @@ export interface Persona {
 export interface TokenPiece {
   id: number;
   text: string;
+  /** The raw bytes behind the token, e.g. "f0 9f". */
+  bytes_hex: string;
 }
 
 export interface Conversation {

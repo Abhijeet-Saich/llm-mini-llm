@@ -4,6 +4,8 @@ Run from the mini-llm/ root:  python -m pytest tests -q
 """
 
 import json
+import threading
+import time
 
 import pytest
 import torch
@@ -45,7 +47,20 @@ def client(model_dir, tmp_path, monkeypatch):
     from server.app import create_app
 
     with TestClient(create_app()) as c:
+        wait_until_ready(c)
         yield c
+
+
+def wait_until_ready(c, timeout=30):
+    """The model loads in a background thread: wait for it."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        health = c.get("/api/health").json()
+        if health["model"] == "ready":
+            return health
+        assert health["model"] != "error", health
+        time.sleep(0.05)
+    raise TimeoutError(c.get("/api/health").json())
 
 
 def read_events(response):
@@ -58,7 +73,7 @@ def read_events(response):
 
 # ---------------------------------------------------------------- basics
 def test_health_info_personas(client):
-    assert client.get("/api/health").json() == {"ok": True}
+    assert client.get("/api/health").json() == {"ok": True, "model": "ready", "detail": None}
 
     info = client.get("/api/info").json()
     assert info["context_length"] == 64
@@ -77,6 +92,13 @@ def test_tokenize(client, tok):
     pieces = client.post("/api/tokenize", json={"text": "Hello world"}).json()
     assert [p["id"] for p in pieces] == tok.encode("Hello world", allow_special=False)
     assert "".join(p["text"] for p in pieces) == "Hello world"
+    assert [p["bytes_hex"] for p in pieces][:1] == [pieces[0]["text"].encode().hex(" ")]
+
+    # An emoji is 4 bytes; if the tokenizer splits it, each piece shows "\ufffd"
+    # as text, but bytes_hex still says exactly which bytes it is.
+    hat = client.post("/api/tokenize", json={"text": "🎩"}).json()
+    assert " ".join(p["bytes_hex"] for p in hat) == "f0 9f 8e a9"
+    assert any("\ufffd" in p["text"] for p in hat) or len(hat) == 1
 
 
 @pytest.mark.parametrize("persona", PERSONAS, ids=lambda p: p.id)
@@ -299,7 +321,7 @@ def test_penalty_start_skips_the_prefix(model_dir, tok):
 
 
 def test_server_does_not_penalize_the_persona_prefix(client, monkeypatch):
-    model = client.app.state.model
+    model = client.app.state.holder.model
     seen = {}
     original = model.generate_stream
 
@@ -318,21 +340,32 @@ def test_server_does_not_penalize_the_persona_prefix(client, monkeypatch):
 
 
 # ---------------------------------------------------------------- int8 + export files (A2, A3)
-def test_int8_quantization(model_dir, tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["int8", "int8-keephead"])
+def test_int8_quantization(model_dir, tmp_path, monkeypatch, mode):
     monkeypatch.setenv("MODEL_DIR", model_dir)
+    monkeypatch.delenv("MODEL_REPO", raising=False)
     monkeypatch.setenv("DEVICE", "cpu")
-    monkeypatch.setenv("QUANTIZE", "int8")
+    monkeypatch.setenv("QUANTIZE", mode)
     monkeypatch.setenv("DB_PATH", str(tmp_path / "chats.db"))
     from server.app import create_app
 
     with TestClient(create_app()) as c:
+        wait_until_ready(c)
         info = c.get("/api/info").json()
-        assert info["quantize"] == "int8"
+        assert info["quantize"] == mode
         float_model, _ = load_exported(model_dir)
         assert info["parameters"] == float_model.num_params()     # counted before quantizing
-        fc = c.app.state.model.blocks[0].mlp.fc
+        model = c.app.state.holder.model
+        fc = model.blocks[0].mlp.fc
         assert isinstance(fc, torch.ao.nn.quantized.dynamic.Linear)
         assert fc.weight().dtype == torch.qint8
+        if mode == "int8-keephead":
+            # The output head stays a float32 nn.Linear, still tied to the embedding.
+            assert type(model.lm_head) is torch.nn.Linear
+            assert model.lm_head.weight is model.wte.weight
+            assert model.lm_head.weight.dtype == torch.float32
+        else:
+            assert isinstance(model.lm_head, torch.ao.nn.quantized.dynamic.Linear)
         cid = c.post("/api/conversations", json={}).json()["id"]
         with c.stream("POST", f"/api/conversations/{cid}/messages",
                       json={"content": "Hi", "max_new_tokens": 3}) as r:
@@ -350,3 +383,125 @@ def test_exported_files_are_world_readable(model_dir):
     for name in ("model.safetensors", "config.json", "tokenizer.json"):
         mode = stat.S_IMODE(os.stat(os.path.join(model_dir, name)).st_mode)
         assert mode == 0o644, (name, oct(mode))
+
+
+def test_unknown_quantize_mode_is_rejected(monkeypatch):
+    from server.config import load_settings
+
+    monkeypatch.setenv("QUANTIZE", "int4")
+    with pytest.raises(ValueError, match="int8-keephead"):
+        load_settings()
+
+
+# ---------------------------------------------------------------- background loading (B3)
+@pytest.fixture
+def slow_client(model_dir, tmp_path, monkeypatch):
+    """A server whose model load waits until the test sets `release`."""
+    import server.model_loader as loader
+
+    release = threading.Event()
+    real_load_exported = loader.load_exported
+
+    def held_load_exported(*args, **kwargs):
+        assert release.wait(30), "test never released the model load"
+        return real_load_exported(*args, **kwargs)
+
+    monkeypatch.setattr(loader, "load_exported", held_load_exported)
+    monkeypatch.setenv("MODEL_DIR", model_dir)
+    monkeypatch.delenv("MODEL_REPO", raising=False)
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "chats.db"))
+    from server.app import create_app
+
+    with TestClient(create_app()) as c:
+        yield c, release
+        release.set()
+
+
+def test_server_answers_while_the_model_loads(slow_client):
+    c, release = slow_client
+    health = c.get("/api/health").json()
+    assert health["ok"] is True and health["model"] == "loading"
+
+    # Things that don't need the model work right away.
+    assert c.get("/api/personas").status_code == 200
+    cid = c.post("/api/conversations", json={"persona_id": "magician"}).json()["id"]
+    assert c.get("/api/conversations").status_code == 200
+
+    # Things that do need it: 503, a clear message, and the status in a header.
+    for r in (c.post("/api/tokenize", json={"text": "hi"}), c.get("/api/info"),
+              c.post(f"/api/conversations/{cid}/messages", json={"content": "hi"})):
+        assert r.status_code == 503
+        assert r.headers["x-model-status"] == "loading"
+        assert "still loading" in r.json()["detail"]
+    # The refused message was not saved.
+    assert c.get(f"/api/conversations/{cid}").json()["messages"] == []
+
+    release.set()
+    wait_until_ready(c)
+    assert c.post("/api/tokenize", json={"text": "hi"}).status_code == 200
+
+
+def test_downloading_status(model_dir, tmp_path, monkeypatch):
+    import server.model_loader as loader
+
+    release = threading.Event()
+
+    def fake_download(holder, repo):
+        holder.total_bytes = 1_865_841_360
+        holder.set("downloading", f"Downloading {repo} (1.9 GB) from Hugging Face")
+        assert release.wait(30)
+        return model_dir
+
+    monkeypatch.setattr(loader, "download", fake_download)
+    monkeypatch.delenv("MODEL_DIR", raising=False)
+    monkeypatch.setenv("MODEL_REPO", "someone/mini-llm-1b-chat")
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "chats.db"))
+    from server.app import create_app
+
+    with TestClient(create_app()) as c:
+        deadline = time.time() + 10
+        while c.get("/api/health").json()["model"] != "downloading" and time.time() < deadline:
+            time.sleep(0.02)
+        health = c.get("/api/health").json()
+        assert health["model"] == "downloading"
+        assert health["total_bytes"] == 1_865_841_360 and "downloaded_bytes" in health
+        r = c.post("/api/tokenize", json={"text": "hi"})
+        assert r.status_code == 503 and "downloading" in r.json()["detail"]
+        release.set()
+        wait_until_ready(c)
+        assert c.get("/api/info").json()["model_source"] == "hf:someone/mini-llm-1b-chat"
+
+
+def test_load_error_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setenv("MODEL_DIR", str(tmp_path / "no-such-model"))
+    monkeypatch.delenv("MODEL_REPO", raising=False)
+    monkeypatch.setenv("DEVICE", "cpu")
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "chats.db"))
+    from server.app import create_app
+
+    with TestClient(create_app()) as c:
+        deadline = time.time() + 10
+        while c.get("/api/health").json()["model"] == "loading" and time.time() < deadline:
+            time.sleep(0.02)
+        health = c.get("/api/health").json()
+        assert health["model"] == "error"
+        assert "FileNotFoundError" in health["detail"]
+        r = c.post("/api/tokenize", json={"text": "hi"})
+        assert r.status_code == 503 and r.headers["x-model-status"] == "error"
+        assert "failed to load" in r.json()["detail"]
+
+
+def test_torch_threads_setting(monkeypatch):
+    import os
+
+    from server.config import load_settings
+
+    monkeypatch.setenv("TORCH_THREADS", "3")
+    assert load_settings().torch_threads == 3
+    monkeypatch.setenv("TORCH_THREADS", "auto")
+    assert load_settings().torch_threads == max(1, (os.cpu_count() or 2) // 2)
+    monkeypatch.setenv("TORCH_THREADS", "0")
+    with pytest.raises(ValueError):
+        load_settings()
