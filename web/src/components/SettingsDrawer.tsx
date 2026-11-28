@@ -129,6 +129,8 @@ function ModelFacts({ info }: { info: ModelInfo | null }) {
     ["Context", `${info.context_length} tokens`],
     ["Device", `${info.device} · ${info.dtype}${info.quantize !== "none" ? ` · ${info.quantize}` : ""}`
       + (info.threads ? ` · ${info.threads} threads` : "")],
+    ...(info.quantize !== "none" && info.quant_engine
+      ? [["int8 engine", info.quant_engine] as [string, string]] : []),
     ["Guardrails", info.guard],
     ["Source", info.model_source],
   ];

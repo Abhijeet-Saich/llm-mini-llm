@@ -18,7 +18,7 @@ import traceback
 
 import torch
 
-from minillm.quantize import quantize_model
+from minillm.quantize import select_engine
 from minillm.weights import load_exported
 from server.config import resolve_device
 
@@ -34,12 +34,14 @@ class ModelHolder:
         self.status = "loading"            # downloading | loading | ready | error
         self.detail = None
         self.total_bytes = None            # download size, when known
-        self.cache_dir = None              # where partial downloads appear
+        self.cache_dir = None              # the Hugging Face cache (HF_HOME) being filled
+        self.cache_start_bytes = 0         # its size when the download started
         self.model = self.tok = None
         self.device = self.source = None
         self.quantize = "none"
         self.n_params = 0
         self.threads = None
+        self.engine = None                 # quantized engine (x86 / fbgemm / qnnpack)
         self.load_seconds = None
 
     @property
@@ -54,19 +56,25 @@ class ModelHolder:
         with self._lock:
             out = {"ok": True, "model": self.status, "detail": self.detail}
             if self.status == "downloading":
-                done = downloaded_bytes(self.cache_dir)
+                done = max(0, folder_bytes(self.cache_dir) - self.cache_start_bytes)
+                if self.total_bytes:
+                    done = min(done, self.total_bytes)
                 out["downloaded_bytes"] = done
                 out["total_bytes"] = self.total_bytes
             return out
 
 
-def downloaded_bytes(cache_dir):
-    """Bytes written so far by in-progress downloads (huggingface_hub writes
-    each file as <blob>.incomplete until it is complete), plus finished blobs."""
-    if not cache_dir or not os.path.isdir(cache_dir):
+def folder_bytes(folder):
+    """Total size of the real files under `folder` (symlinks not counted).
+
+    Download progress = how much the Hugging Face cache has grown since the
+    download started. Measuring the whole cache works whatever layout the
+    installed huggingface_hub uses (per-repo blobs/, a shared blobs/ store, or
+    Xet staging files) and counts partial files as they grow."""
+    if not folder or not os.path.isdir(folder):
         return 0
     total = 0
-    for root, _, files in os.walk(cache_dir):
+    for root, _, files in os.walk(folder):
         for name in files:
             path = os.path.join(root, name)
             if not os.path.islink(path):
@@ -99,8 +107,8 @@ def download(holder, repo):
     if all(isinstance(p, str) for p in cached):
         return os.path.dirname(cached[0])
 
-    holder.cache_dir = os.path.join(constants.HF_HUB_CACHE,
-                                    "models--" + repo.replace("/", "--"), "blobs")
+    holder.cache_dir = constants.HF_HOME
+    holder.cache_start_bytes = folder_bytes(holder.cache_dir)
     try:
         info = HfApi().model_info(repo, files_metadata=True)
         holder.total_bytes = sum(s.size or 0 for s in info.siblings if s.rfilename in MODEL_FILES)
@@ -130,13 +138,17 @@ def load(holder, settings):
         holder.threads = torch.get_num_threads()
         # The weights are stored in bfloat16: keep that on a GPU, use float32 on CPU.
         dtype = torch.bfloat16 if device == "cuda" else torch.float32
-        model, tok = load_exported(folder, device=device, dtype=dtype)
-        n_params = model.num_params()       # before quantizing (int8 weights aren't Parameters)
         quantize = settings.quantize
         if quantize != "none" and device != "cpu":
             print(f"QUANTIZE={quantize} only applies on CPU; ignoring it on {device}", flush=True)
             quantize = "none"
-        model = quantize_model(model, quantize)
+        if device == "cpu":
+            holder.engine = select_engine()
+            print(f"quantized engine: {holder.engine} "
+                  f"(supported: {', '.join(torch.backends.quantized.supported_engines)})", flush=True)
+        # Built block by block, quantizing as it goes: the full float32 model never exists.
+        model, tok = load_exported(folder, device=device, dtype=dtype, quantize=quantize)
+        n_params = model.n_params
         gc.collect()
         release_free_memory()
 

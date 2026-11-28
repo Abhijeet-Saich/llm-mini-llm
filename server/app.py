@@ -155,6 +155,7 @@ def create_app():
             "model_source": m.source,
             "load_seconds": m.load_seconds,
             "threads": m.threads,
+            "quant_engine": m.engine,
             "max_new_tokens": st.settings.max_new_tokens,
             "max_history_messages": st.settings.max_history_messages,
         }

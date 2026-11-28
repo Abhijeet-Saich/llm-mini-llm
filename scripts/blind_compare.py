@@ -24,7 +24,6 @@ import time
 import torch
 
 from minillm.chat_format import render_for_reply
-from minillm.quantize import quantize_model
 from minillm.weights import load_exported
 
 MODES = ("none", "int8-keephead")
@@ -59,8 +58,7 @@ PROMPTS = [
 
 
 def generate_all(model_dir, mode, max_new_tokens):
-    model, tok = load_exported(model_dir)
-    model = quantize_model(model, mode)
+    model, tok = load_exported(model_dir, quantize=mode)
     stop = tok.special["<|assistant_end|>"]
     replies = []
     t0 = time.time()

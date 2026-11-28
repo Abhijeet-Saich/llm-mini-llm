@@ -46,6 +46,7 @@ export function App() {
     return h;
   }, []);
 
+  /** Load everything that doesn't need the model. Returns whether it worked. */
   const init = useCallback(async () => {
     try {
       const [p, c] = await Promise.all([api.personas(), api.listConversations()]);
@@ -54,8 +55,10 @@ export function App() {
       setBackendDown(false);
       setNotice(null);
       await checkHealth();
+      return true;
     } catch (e) {
       fail(e);
+      return false;
     }
   }, [fail, checkHealth]);
 
@@ -86,7 +89,19 @@ export function App() {
   }, []);
 
   const chat = useChat(selectedId, info?.context_length ?? 1024, refreshList);
-  const { conversation, setConversation } = chat;
+  const { conversation, setConversation, reload: reloadChat } = chat;
+
+  // Server unreachable (e.g. the page opened before the api container answers,
+  // on a first start): keep trying every 3 s, then pick up where we were.
+  useEffect(() => {
+    if (!backendDown) return;
+    const timer = setInterval(() => {
+      void init().then((ok) => {
+        if (ok) void reloadChat();
+      });
+    }, HEALTH_POLL_MS);
+    return () => clearInterval(timer);
+  }, [backendDown, init, reloadChat]);
   const persona = personas.find((p) => p.id === conversation?.persona_id);
 
   // A deleted or unknown conversation in the address: go back to the start page.
@@ -157,9 +172,10 @@ export function App() {
       <main className="main">
         {backendDown && (
           <div className="banner error" role="alert">
-            <span>Can't reach the chat server. Check that it is running, then retry.</span>
-            <button type="button" className="button small" onClick={() => void init().then(() => chat.reload())}>
-              Retry
+            <span>Can't reach the chat server. Retrying every few seconds…</span>
+            <button type="button" className="button small"
+                    onClick={() => void init().then((ok) => { if (ok) void reloadChat(); })}>
+              Retry now
             </button>
           </div>
         )}

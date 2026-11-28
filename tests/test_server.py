@@ -447,9 +447,17 @@ def test_downloading_status(model_dir, tmp_path, monkeypatch):
 
     release = threading.Event()
 
+    cache = tmp_path / "hf-cache"
+    (cache / "already-there").mkdir(parents=True)
+    (cache / "already-there" / "old.bin").write_bytes(b"x" * 500)     # not part of this download
+
     def fake_download(holder, repo):
         holder.total_bytes = 1_865_841_360
+        holder.cache_dir = str(cache)
+        holder.cache_start_bytes = loader.folder_bytes(str(cache))
         holder.set("downloading", f"Downloading {repo} (1.9 GB) from Hugging Face")
+        (cache / "blobs").mkdir()
+        (cache / "blobs" / "abc.incomplete").write_bytes(b"y" * 1234)  # a partial download
         assert release.wait(30)
         return model_dir
 
@@ -466,7 +474,8 @@ def test_downloading_status(model_dir, tmp_path, monkeypatch):
             time.sleep(0.02)
         health = c.get("/api/health").json()
         assert health["model"] == "downloading"
-        assert health["total_bytes"] == 1_865_841_360 and "downloaded_bytes" in health
+        assert health["total_bytes"] == 1_865_841_360
+        assert health["downloaded_bytes"] == 1234        # only what this download added
         r = c.post("/api/tokenize", json={"text": "hi"})
         assert r.status_code == 503 and "downloading" in r.json()["detail"]
         release.set()
@@ -505,3 +514,50 @@ def test_torch_threads_setting(monkeypatch):
     monkeypatch.setenv("TORCH_THREADS", "0")
     with pytest.raises(ValueError):
         load_settings()
+
+
+# ---------------------------------------------------------------- streaming loader (Phase 4a, A)
+@pytest.mark.parametrize("mode", ["none", "int8", "int8-keephead"])
+def test_streaming_loader_matches_the_old_loader(model_dir, tok, mode):
+    """Block-by-block loading (+ quantizing) must give exactly the same model as
+    loading everything and quantizing afterwards."""
+    from minillm.weights import load_exported_full
+
+    old, _ = load_exported_full(model_dir, quantize=mode)
+    new, _ = load_exported(model_dir, quantize=mode)
+    assert new.n_params == old.n_params
+    for prompt in ["Hello!", "What is the capital of France?", "Tell me a short story."]:
+        idx = torch.tensor([render_for_reply(tok, [{"role": "user", "content": prompt}])])
+        assert torch.equal(new.generate(idx, 20, temperature=0), old.generate(idx, 20, temperature=0))
+    if mode == "int8":
+        assert isinstance(new.lm_head, torch.ao.nn.quantized.dynamic.Linear)
+    else:
+        assert new.lm_head.weight is new.wte.weight            # still tied
+    assert not any(t.is_meta for t in new.parameters())
+
+
+def test_streaming_loader_rejects_mismatched_weights(model_dir, tmp_path):
+    import json
+    import shutil
+
+    from minillm.weights import load_exported as load
+
+    bad = tmp_path / "bad"
+    shutil.copytree(model_dir, bad)
+    config = json.loads((bad / "config.json").read_text())
+    config["n_layer"] += 1                                    # file has one block fewer
+    (bad / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="blocks.2"):
+        load(str(bad))
+
+
+def test_quantized_engine_is_selected_and_reported(client):
+    from minillm.quantize import select_engine
+
+    engine = select_engine()
+    assert engine in torch.backends.quantized.supported_engines
+    assert torch.backends.quantized.engine == engine
+    import platform
+    if platform.machine().lower() in ("x86_64", "amd64"):
+        assert engine in ("x86", "fbgemm")
+    assert client.get("/api/info").json()["quant_engine"] == engine

@@ -25,8 +25,8 @@ import time
 import torch
 
 from minillm.chat_format import render_for_reply
-from minillm.quantize import MODES, quantize_model
-from minillm.weights import load_exported
+from minillm.quantize import MODES
+from minillm.weights import load_exported, load_exported_full
 
 PROMPTS = [
     "What is the capital of France?",
@@ -52,6 +52,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-dir", required=True)
     p.add_argument("--quantize", choices=MODES, default="none")
+    p.add_argument("--loader", choices=["stream", "full"], default="stream",
+                   help="stream = block by block (the server's); full = the old whole-model load")
     p.add_argument("--new-tokens", type=int, default=100)
     p.add_argument("--threads", type=int, default=0, help="torch threads; 0 = PyTorch's default")
     p.add_argument("--save-ids", help="write the generated token ids to this JSON file")
@@ -60,10 +62,13 @@ def main():
     if args.threads:
         torch.set_num_threads(args.threads)
     t0 = time.time()
-    model, tok = load_exported(args.model_dir)
-    model = quantize_model(model, args.quantize)
+    if args.loader == "stream":
+        model, tok = load_exported(args.model_dir, quantize=args.quantize)
+    else:
+        model, tok = load_exported_full(args.model_dir, quantize=args.quantize)
     load_seconds = time.time() - t0
-    print(f"loaded {args.model_dir} (quantize={args.quantize}) in {load_seconds:.1f}s, "
+    print(f"loaded {args.model_dir} (quantize={args.quantize}, loader={args.loader}) "
+          f"in {load_seconds:.1f}s, "
           f"{torch.get_num_threads()} threads")
 
     # Warm-up: the first call pays one-time costs (memory allocation, kernel setup).
@@ -90,7 +95,7 @@ def main():
     print(f"peak RAM: {peak_ram_gb():.2f} GB")
     if args.save_ids:
         with open(args.save_ids, "w") as f:
-            json.dump({"quantize": args.quantize, "results": results,
+            json.dump({"quantize": args.quantize, "loader": args.loader, "results": results,
                        "tokens_per_sec": total_tokens / total_time, "peak_ram_gb": peak_ram_gb(),
                        "steady_rss_gb": steady_rss, "load_seconds": load_seconds}, f)
 

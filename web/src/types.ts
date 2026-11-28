@@ -23,6 +23,8 @@ export interface ModelInfo {
   max_history_messages: number;
   load_seconds: number | null;
   threads: number | null;
+  /** int8 kernel library: "x86" / "fbgemm" (Intel, AMD) or "qnnpack" (ARM). */
+  quant_engine: string | null;
 }
 
 export interface Persona {

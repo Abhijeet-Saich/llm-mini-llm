@@ -7,3 +7,5 @@ uvicorn
 safetensors
 huggingface_hub
 regex
+# torch warns "Failed to initialize NumPy" at import without it (the local venv pins numpy<2)
+numpy
