@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api, ApiError, NetworkError } from "./api";
+import { type DecisionEntry, decisionsFrom, liveDecision } from "./guard";
 import type { Prefs } from "./prefs";
 import { streamMessage } from "./sse";
 import type { Blocked, ConversationWithMessages, Message } from "./types";
@@ -18,6 +19,8 @@ export interface ChatMessage {
   interrupted?: boolean;
   blocked?: Blocked | null;
   error?: string | null;
+  /** The self-harm support card instead of a model reply. */
+  support?: boolean;
 }
 
 export interface LoadError {
@@ -47,6 +50,7 @@ export function toChatMessages(messages: Message[]): ChatMessage[] {
       interrupted: meta.interrupted ?? false,
       blocked: meta.blocked ?? null,
       error: meta.error ?? null,
+      support: m.role === "assistant" && (meta.support ?? false),
     });
   }
   return out;
@@ -78,6 +82,7 @@ export function useChat(
   const [loadError, setLoadError] = useState<LoadError | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [context, setContext] = useState<ContextUse | null>(null);
+  const [decisions, setDecisions] = useState<DecisionEntry[]>([]);
   const abortRef = useRef<AbortController | null>(null);
   const onActivityRef = useRef(onActivity);
   onActivityRef.current = onActivity;
@@ -87,6 +92,7 @@ export function useChat(
       setConversation(null);
       setMessages([]);
       setContext(null);
+      setDecisions([]);
       return;
     }
     setLoading(true);
@@ -96,6 +102,7 @@ export function useChat(
       setConversation(c);
       setMessages(toChatMessages(c.messages));
       setContext(contextFromMessages(c.messages, contextLimit));
+      setDecisions(decisionsFrom(c.messages));
     } catch (e) {
       setLoadError({
         message: e instanceof Error ? e.message : String(e),
@@ -152,6 +159,8 @@ export function useChat(
                 update(replyKey, () => ({ blocked, content: "" }));
               }
             },
+            onGuard: (d) => setDecisions((ds) => [...ds, liveDecision(d, content, newKey("d"))]),
+            onSupport: () => update(replyKey, () => ({ support: true, content: "" })),
             onDone: (d) => {
               update(replyKey, () => ({
                 streaming: false, tokens: d.tokens, tokensPerSec: d.tokens_per_sec,
@@ -181,5 +190,5 @@ export function useChat(
   const stop = useCallback(() => abortRef.current?.abort(), []);
 
   return { conversation, setConversation, messages, loading, loadError, reload: load,
-           streaming, send, stop, context };
+           streaming, send, stop, context, decisions };
 }

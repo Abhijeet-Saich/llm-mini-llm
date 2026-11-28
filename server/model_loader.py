@@ -120,8 +120,23 @@ def download(holder, repo):
     return os.path.dirname(paths[0])
 
 
-def load(holder, settings):
+def load_guard(guard_holder, settings):
+    """The safety classifier (small: loaded before the model). A failure is
+    reported in /api/health; the model still loads."""
+    try:
+        guard_holder.load(threads=settings.torch_threads)
+        if guard_holder.name != "none":
+            print(f"guard {guard_holder.name} ready ({guard_holder.label}, "
+                  f"{guard_holder.load_seconds:.0f}s)", flush=True)
+    except Exception as e:
+        traceback.print_exc()
+        guard_holder.status, guard_holder.detail = "error", f"{type(e).__name__}: {e}"
+
+
+def load(holder, settings, guard_holder=None):
     """Runs in the background thread. Never raises: failures become status=error."""
+    if guard_holder is not None:
+        load_guard(guard_holder, settings)
     t0 = time.time()
     try:
         if settings.model_dir:
@@ -164,7 +179,8 @@ def load(holder, settings):
         holder.set("error", f"{type(e).__name__}: {e}")
 
 
-def start_loading(holder, settings):
-    thread = threading.Thread(target=load, args=(holder, settings), name="model-loader", daemon=True)
+def start_loading(holder, settings, guard_holder=None):
+    thread = threading.Thread(target=load, args=(holder, settings, guard_holder), name="model-loader",
+                              daemon=True)
     thread.start()
     return thread

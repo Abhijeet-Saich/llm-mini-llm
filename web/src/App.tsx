@@ -76,6 +76,9 @@ export function App() {
     return () => clearInterval(timer);
   }, [backendDown, modelStatus, checkHealth, fail]);
   const modelReady = modelStatus === "ready";
+  const guard = health?.guard;
+  const guardName = guard && guard.name !== "none"
+    ? guard.label + (guard.status === "error" ? " (failed to load)" : "") : guard ? "none" : null;
 
   useEffect(() => {
     const onHash = () => setSelectedId(idFromHash());
@@ -212,6 +215,7 @@ export function App() {
               <input type="checkbox" checked={prefs.guardrails}
                      onChange={(e) => setPrefs({ guardrails: e.target.checked })} />
               <span>Guardrails</span>
+              {guardName && <span className="toggle-guard">· {guardName}</span>}
             </label>
             <button type="button" className="button" aria-expanded={drawerOpen} aria-controls="settings"
                     onClick={() => setPrefs({ drawerOpen: !drawerOpen })}>
@@ -260,6 +264,7 @@ export function App() {
               conversation ? patchConversation(conversation.id, { system_prompt: value }) : Promise.resolve()}
             context={chat.context}
             composerText={draft}
+            decisions={chat.decisions}
             onClose={() => setPrefs({ drawerOpen: false })}
           />
         </div>
@@ -299,7 +304,12 @@ function ModelBanner({ health, onRetry }: { health: Health; onRetry: () => void 
   }
   let text = "Loading the model… (usually under a minute)";
   let pct: number | null = null;
-  if (health.model === "downloading") {
+  const guard = health.guard;
+  if (guard && (guard.status === "downloading" || guard.status === "loading")) {
+    text = guard.status === "downloading"
+      ? `Downloading the safety checker (${guard.label}, first start only)…`
+      : "Loading the safety checker…";
+  } else if (health.model === "downloading") {
     const total = health.total_bytes ?? null;
     const size = total ? `${(total / 1e9).toFixed(1)} GB` : "1.9 GB";
     text = `Downloading the model (≈${size}, first start only)…`;

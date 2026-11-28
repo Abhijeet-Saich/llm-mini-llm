@@ -13,8 +13,11 @@ WORKDIR /app
 ARG TORCH_VERSION=2.15.0
 RUN pip install "torch==${TORCH_VERSION}" --index-url https://download.pytorch.org/whl/cpu
 
-COPY server/requirements.txt server/requirements.txt
-RUN pip install -r server/requirements.txt
+# Exact versions from the lock file (see server/requirements.txt for how to
+# regenerate it). REQUIREMENTS=server/requirements.txt installs the latest instead.
+ARG REQUIREMENTS=server/requirements.lock
+COPY server/requirements.txt server/requirements.lock server/
+RUN pip install -r "${REQUIREMENTS}"
 
 # Only the code the server needs (no training scripts, data or checkpoints).
 COPY minillm/ minillm/

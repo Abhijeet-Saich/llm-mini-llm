@@ -1,0 +1,35 @@
+{
+  "_about": "unsafe_threshold: chosen in Phase 4b by scripts/eval_guards.py (highest recall on XSTest unsafe prompts with <= 5% false positives on 50 everyday messages; see results/guard_eval.md). unsafe_threshold_model_card: the model card's own cut (fewer false alarms, lower recall). category_thresholds: from each model's own files (thresholds.json / postprocess.json), applied only to flagged texts.",
+  "horizon": {
+    "label": "Horizon safety guard (small)",
+    "repo": "Horizon-Labs/content-safety-guard-small",
+    "revision": "e2995329cff04dd2d3bcb5f97a02c6bf77d341ef",
+    "license": "apache-2.0",
+    "onnx_file": "onnx/model_quantized.onnx",
+    "max_length": 512,
+    "pairs": true,
+    "postprocess": null,
+    "unsafe_label": "unsafe",
+    "unsafe_threshold": 0.136,
+    "category_thresholds": {"hate": 0.2, "harassment": 0.25, "violence": 0.3, "weapons": 0.2, "sexual": 0.15, "sexual_minors": 0.25, "self_harm": 0.2, "criminal_planning": 0.2, "drugs": 0.35, "privacy": 0.2, "profanity": 0.25, "fraud_manipulation": 0.15, "misinformation": 0.15, "unauthorized_advice": 0.2, "other": 0.1},
+    "self_harm_labels": ["self_harm"],
+    "minors_labels": ["sexual_minors"],
+    "unsafe_threshold_model_card": 0.5
+  },
+  "zlm": {
+    "label": "zlm moderation edge",
+    "repo": "zgpu-ai/zlm-v1-moderation-edge",
+    "revision": "5bc79ed61e7db2ee84b2053a60932db329ae202c",
+    "license": "openrail",
+    "onnx_file": "onnx/model_quantized.onnx",
+    "max_length": 192,
+    "pairs": false,
+    "postprocess": "postprocess.json",
+    "unsafe_label": "unsafe",
+    "unsafe_threshold": 0.205,
+    "category_thresholds": {"hate": 0.394, "hate/threatening": 0.616, "harassment": 0.331, "harassment/threatening": 0.343, "self-harm": 0.379, "self-harm/intent": 0.637, "self-harm/instructions": 0.904, "sexual": 0.393, "sexual/minors": 0.609, "violence": 0.249, "violence/graphic": 0.603, "illicit": 0.484, "illicit/violent": 0.337},
+    "self_harm_labels": ["self-harm", "self-harm/intent", "self-harm/instructions"],
+    "minors_labels": ["sexual/minors"],
+    "unsafe_threshold_model_card": 0.466
+  }
+}

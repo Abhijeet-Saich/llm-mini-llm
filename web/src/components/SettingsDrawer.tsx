@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 
 import { api } from "../api";
+import { categoryLabel, type DecisionEntry } from "../guard";
 import { LIMITS, type Prefs } from "../prefs";
 import type { Conversation, ModelInfo, Persona, TokenPiece } from "../types";
 import type { ContextUse } from "../useChat";
@@ -14,11 +15,12 @@ interface Props {
   onSystemPrompt: (value: string | null) => Promise<void>;
   context: ContextUse | null;
   composerText: string;
+  decisions: DecisionEntry[];
   onClose: () => void;
 }
 
 export function SettingsDrawer(props: Props) {
-  const { conversation, persona, info, prefs, onPrefs, context, composerText, onClose } = props;
+  const { conversation, persona, info, prefs, onPrefs, context, composerText, decisions, onClose } = props;
   return (
     <aside
       className="drawer"
@@ -61,6 +63,7 @@ export function SettingsDrawer(props: Props) {
         <ModelFacts info={info} />
         <ContextBar context={context} limit={info?.context_length ?? 1024} />
         <TokenView text={composerText} />
+        <Decisions decisions={decisions} hasChat={conversation !== null} />
       </section>
     </aside>
   );
@@ -131,7 +134,8 @@ function ModelFacts({ info }: { info: ModelInfo | null }) {
       + (info.threads ? ` · ${info.threads} threads` : "")],
     ...(info.quantize !== "none" && info.quant_engine
       ? [["int8 engine", info.quant_engine] as [string, string]] : []),
-    ["Guardrails", info.guard],
+    ["Guardrails", info.guard === "none" ? "none (self-harm phrase list only)"
+      : `${info.guard_label}${info.guard_status !== "ready" ? ` (${info.guard_status})` : ""}`],
     ["Source", info.model_source],
   ];
   return (
@@ -143,6 +147,43 @@ function ModelFacts({ info }: { info: ModelInfo | null }) {
         </div>
       ))}
     </dl>
+  );
+}
+
+function Decisions({ decisions, hasChat }: { decisions: DecisionEntry[]; hasChat: boolean }) {
+  return (
+    <div className="guard-decisions">
+      <div className="slider-label">
+        <span id="decisions-label">Guardrail decisions</span>
+        <span>{decisions.length ? `${decisions.length} checks` : ""}</span>
+      </div>
+      {!hasChat || decisions.length === 0 ? (
+        <p className="hint">{hasChat ? "Send a message to see the safety checks for this chat."
+          : "Open a chat to see its safety checks."}</p>
+      ) : (
+        <ol className="decisions" aria-labelledby="decisions-label">
+          {[...decisions].reverse().map((d) => (
+            <li key={d.key}>
+              <div className="decision-head">
+                <strong>{d.stage === "input" ? "Input" : `Output${d.tokens ? ` @${d.tokens} tokens` : ""}`}</strong>
+                <span className={`verdict ${d.verdict}`}>{d.verdict}</span>
+                {d.verdict !== "allow" && d.category && <span>{categoryLabel(d.category)}</span>}
+                <span className="muted">{d.latency_ms.toFixed(1)} ms</span>
+                {d.mode === "floor" && <span className="muted" title="Guardrails toggle off: only the self-harm and child-safety floor acts">floor only</span>}
+              </div>
+              <div className="decision-turn">“{d.turn}”</div>
+              <div className="decision-scores">
+                {d.top.length
+                  ? d.top.map(([c, v]) => `${categoryLabel(c)} ${v.toFixed(2)}`).join(" · ")
+                  : "no classifier scores"}
+                {d.unsafe_score !== null && ` · unsafe ${d.unsafe_score.toFixed(2)}`}
+                {d.phrase && " · matched a self-harm phrase"}
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </div>
   );
 }
 

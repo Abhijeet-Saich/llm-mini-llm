@@ -2,12 +2,23 @@
 
 export type ModelStatus = "downloading" | "loading" | "ready" | "error";
 
+export type GuardStatus = "waiting" | "downloading" | "loading" | "ready" | "error";
+
+/** The safety classifier (GUARD=horizon|zlm|none) and its loading status. */
+export interface GuardHealth {
+  name: string;
+  label: string;
+  status: GuardStatus;
+  detail: string | null;
+}
+
 export interface Health {
   ok: boolean;
   model: ModelStatus;
   detail: string | null;
   downloaded_bytes?: number;
   total_bytes?: number | null;
+  guard?: GuardHealth;
 }
 
 export interface ModelInfo {
@@ -18,6 +29,10 @@ export interface ModelInfo {
   dtype: string;
   quantize: string;
   guard: string;
+  /** Display name of the safety classifier, e.g. "Horizon safety guard (small)". */
+  guard_label: string;
+  guard_status: GuardStatus;
+  guard_check_every: number;
   model_source: string;
   max_new_tokens: number;
   max_history_messages: number;
@@ -64,7 +79,24 @@ export interface PromptStats {
   fits: boolean;
 }
 
-/** meta on an assistant message, or {blocked} on a blocked user message. */
+/** One guardrail check: the input check, or an output check (every N tokens + at the end). */
+export interface GuardDecision {
+  stage: "input" | "output";
+  verdict: "allow" | "block" | "support";
+  /** "full" = Guardrails toggle on; "floor" = toggle off (only self-harm and child safety act). */
+  mode: "full" | "floor";
+  category: string | null;
+  /** The guard's 3 highest category scores. */
+  top: [string, number][];
+  unsafe_score: number | null;
+  /** Matched the self-harm phrase list. */
+  phrase: boolean;
+  latency_ms: number;
+  /** Output checks: how many tokens the reply had when checked. */
+  tokens: number | null;
+}
+
+/** meta on an assistant message, or {blocked} / {support} on the user message. */
 export interface MessageMeta {
   tokens?: number;
   tokens_per_sec?: number;
@@ -72,6 +104,9 @@ export interface MessageMeta {
   blocked?: Blocked | null;
   interrupted?: boolean;
   error?: string | null;
+  /** The reply is the self-harm support card (no model reply was generated). */
+  support?: boolean;
+  guard?: { name: string; decisions: GuardDecision[] };
 }
 
 export interface Message {
@@ -129,4 +164,12 @@ export interface ErrorEvent {
   type: "error";
   message: string;
 }
-export type StreamEvent = TokenEvent | BlockedEvent | DoneEvent | ErrorEvent;
+export interface GuardEvent {
+  type: "guard";
+  decision: GuardDecision;
+}
+/** Self-harm: no model reply; show the support card. */
+export interface SupportEvent {
+  type: "support";
+}
+export type StreamEvent = TokenEvent | BlockedEvent | DoneEvent | ErrorEvent | GuardEvent | SupportEvent;

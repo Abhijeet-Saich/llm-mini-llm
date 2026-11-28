@@ -4,6 +4,10 @@ import os
 from dataclasses import dataclass
 
 from minillm.quantize import MODES
+from server.guardrails import GUARD_NAMES
+
+# The default safety classifier: see results/guard_eval.md for why.
+DEFAULT_GUARD = "horizon"
 
 
 @dataclass
@@ -17,6 +21,8 @@ class Settings:
     max_new_tokens: int
     max_history_messages: int
     cors_origins: list[str]
+    guard: str                 # safety classifier: "none", "horizon" or "zlm" (server/guards.json)
+    guard_check_every: int     # output check every N generated tokens (and at the end)
 
 
 def load_settings() -> Settings:
@@ -27,6 +33,12 @@ def load_settings() -> Settings:
     quantize = os.environ.get("QUANTIZE", "none")
     if quantize not in MODES:
         raise ValueError(f"QUANTIZE must be one of {', '.join(MODES)}, not {quantize!r}")
+    guard = os.environ.get("GUARD", DEFAULT_GUARD).strip().lower()
+    if guard == "qwen3guard":
+        raise ValueError("GUARD=qwen3guard is not available: it needs the transformers package, "
+                         "which the server doesn't install (see results/guard_eval.md)")
+    if guard not in GUARD_NAMES:
+        raise ValueError(f"GUARD must be one of {', '.join(GUARD_NAMES)}, not {guard!r}")
     origins = os.environ.get("CORS_ORIGINS", "http://localhost:5173,http://localhost:3000")
     return Settings(
         model_dir=os.environ.get("MODEL_DIR") or None,
@@ -38,6 +50,8 @@ def load_settings() -> Settings:
         max_new_tokens=int(os.environ.get("MAX_NEW_TOKENS", "300")),
         max_history_messages=int(os.environ.get("MAX_HISTORY_MESSAGES", "8")),
         cors_origins=[o.strip() for o in origins.split(",") if o.strip()],
+        guard=guard,
+        guard_check_every=int(os.environ.get("GUARD_CHECK_EVERY", "40")),
     )
 
 

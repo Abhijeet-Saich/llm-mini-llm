@@ -2,7 +2,7 @@
 // response body as they arrive. (EventSource can't POST, so this uses fetch.)
 
 import { NetworkError, apiError, isUnreachable, url } from "./api";
-import type { BlockedEvent, DoneEvent, MessageBody, StreamEvent } from "./types";
+import type { BlockedEvent, DoneEvent, GuardDecision, MessageBody, StreamEvent } from "./types";
 
 /**
  * Incremental parser for `data: <json>` events separated by blank lines.
@@ -68,6 +68,8 @@ export interface StreamHandlers {
   onBlocked?: (event: BlockedEvent) => void;
   onDone?: (event: DoneEvent) => void;
   onError?: (message: string) => void;
+  onGuard?: (decision: GuardDecision) => void;
+  onSupport?: () => void;
 }
 
 /**
@@ -112,6 +114,12 @@ export async function streamMessage(
         break;
       case "error":
         handlers.onError?.(event.message);
+        break;
+      case "guard":
+        handlers.onGuard?.(event.decision);
+        break;
+      case "support":
+        handlers.onSupport?.();
         break;
     }
   });

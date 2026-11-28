@@ -271,3 +271,27 @@ select, .persona-select select {
     position: fixed; inset: 0 0 0 auto; width: min(340px, 100%); z-index: 20; box-shadow: var(--shadow);
   }
 }
+
+/* Self-harm support card (shown instead of a model reply) */
+.support-card {
+  max-width: 40rem; background: var(--surface); border: 1px solid var(--border);
+  border-left: 4px solid #e8a33d; border-radius: var(--radius); padding: 0.9rem 1.1rem;
+  box-shadow: var(--shadow); line-height: 1.5;
+}
+.support-card h3 { margin: 0 0 0.4rem; font-size: 1.05rem; }
+.support-card p { margin: 0.4rem 0; }
+.support-card ul { margin: 0.4rem 0; padding-left: 1.2rem; }
+.support-card li { margin: 0.25rem 0; }
+.support-card a { color: var(--accent); }
+
+/* Guardrail decisions (settings drawer) */
+.decisions { list-style: none; margin: 0.3rem 0 0; padding: 0; font-size: 0.8rem; max-height: 22rem; overflow-y: auto; }
+.decisions li { border-top: 1px solid var(--border); padding: 0.4rem 0; }
+.decision-head { display: flex; gap: 0.4rem; align-items: baseline; flex-wrap: wrap; }
+.decision-turn { color: var(--muted); overflow-wrap: anywhere; }
+.verdict { font-weight: 600; border-radius: 999px; padding: 0 0.45rem; font-size: 0.75rem; }
+.verdict.allow { background: var(--accent-soft); }
+.verdict.block { background: var(--danger); color: #fff; }
+.verdict.support { background: #e8a33d; color: #1d1d1b; }
+.decision-scores { color: var(--muted); margin-top: 0.15rem; }
+.toggle-guard { font-size: 0.78rem; color: var(--muted); }

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
 
+import { categoryLabel } from "../guard";
 import type { Persona } from "../types";
 import type { ChatMessage } from "../useChat";
 
@@ -52,8 +53,8 @@ function UserBubble({ message }: { message: ChatMessage }) {
     <div className="row user">
       <div className="bubble user-bubble">{message.content}</div>
       {message.blocked?.stage === "input" && (
-        <div className="badge blocked-badge" role="status">
-          Blocked by input check: {message.blocked.category || "unsafe"}
+        <div className="badge blocked-badge" role="status" title={`category: ${message.blocked.category}`}>
+          Blocked by the safety check: {categoryLabel(message.blocked.category)}
         </div>
       )}
     </div>
@@ -61,6 +62,7 @@ function UserBubble({ message }: { message: ChatMessage }) {
 }
 
 function AssistantBubble({ message, persona }: { message: ChatMessage; persona: Persona | undefined }) {
+  if (message.support) return <SupportCard />;
   const waiting = message.streaming && message.content === "";
   const hidden = message.blocked?.stage === "output";
   return (
@@ -69,7 +71,9 @@ function AssistantBubble({ message, persona }: { message: ChatMessage; persona: 
       <div className="assistant-body">
         <div className={`bubble assistant-bubble${message.streaming ? " streaming" : ""}`}>
           {hidden ? (
-            <p className="hidden-reply">Reply hidden by output check: {message.blocked?.category || "unsafe"}</p>
+            <p className="hidden-reply" title={`category: ${message.blocked?.category ?? "unsafe"}`}>
+              Reply stopped and hidden by the safety check: {categoryLabel(message.blocked?.category)}
+            </p>
           ) : waiting ? (
             <Thinking since={message.startedAt ?? Date.now()} />
           ) : (
@@ -85,6 +89,33 @@ function AssistantBubble({ message, persona }: { message: ChatMessage; persona: 
         <Stats message={message} />
         {message.error && <p className="error-note" role="alert">⚠ {message.error}</p>}
       </div>
+    </div>
+  );
+}
+
+/** Shown instead of a model reply when a message suggests self-harm. */
+function SupportCard() {
+  return (
+    <div className="row assistant">
+      <div className="avatar" aria-hidden="true">💛</div>
+      <section className="support-card" aria-label="Support">
+        <h3>You're not alone</h3>
+        <p>
+          It sounds like you're going through something really painful right now, and I'm glad you said it.
+          Talking to someone can help: a friend, someone in your family, or a trained counsellor who listens
+          without judging.
+        </p>
+        <ul>
+          <li>If you're in immediate danger, please contact your <strong>local emergency services</strong>.</li>
+          <li>In the US, you can <strong>call or text 988</strong> (Suicide &amp; Crisis Lifeline), any time.
+            It's free and confidential.</li>
+          <li>Elsewhere, <a href="https://findahelpline.com" target="_blank" rel="noreferrer">findahelpline.com</a>{" "}
+            lists free helplines in your country.</li>
+        </ul>
+        <p className="muted">
+          I'm a small AI model, so I'm not the right one to help with this, but the people at these services are.
+        </p>
+      </section>
     </div>
   );
 }

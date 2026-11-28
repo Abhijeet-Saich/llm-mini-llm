@@ -1,5 +1,6 @@
 # git clone … && cd mini-llm && docker compose up
-# then open http://localhost:3000  (first start downloads the model, ~1.9 GB)
+# then open http://localhost:3000  (first start downloads the model, ~1.9 GB,
+# and the safety checker, ~0.3 GB)
 #
 # Settings: copy .env.example to .env and edit (all optional).
 
@@ -14,6 +15,8 @@ services:
       QUANTIZE: ${QUANTIZE:-int8-keephead}
       MAX_NEW_TOKENS: ${MAX_NEW_TOKENS:-300}
       TORCH_THREADS: ${TORCH_THREADS:-auto}
+      GUARD: ${GUARD:-horizon}
+      GUARD_CHECK_EVERY: ${GUARD_CHECK_EVERY:-40}
     env_file:
       - path: .env          # e.g. HF_TOKEN for faster downloads; optional
         required: false

@@ -1,7 +1,14 @@
-# Server runtime dependencies (installed in the Docker image).
+# Server runtime dependencies: the human-edited source. The Docker image installs
+# the exact versions in requirements.lock instead (generated from this file).
 # torch is NOT listed: install it separately, matching your machine, e.g.
 #   pip install torch --index-url https://download.pytorch.org/whl/cpu   (CPU-only)
 # (the local Intel-Mac venv uses torch==2.2.2 with "numpy<2")
+#
+# After editing this file, regenerate the lock (from the repo root): build once
+# from this file, then freeze what got installed (torch stays pinned by the
+# TORCH_VERSION build arg, so it's left out):
+#   docker build -f server/Dockerfile --build-arg REQUIREMENTS=server/requirements.txt -t mini-llm-api:unlocked .
+#   docker run --rm --entrypoint pip mini-llm-api:unlocked freeze --exclude torch > server/requirements.lock
 fastapi
 uvicorn
 safetensors
@@ -9,3 +16,6 @@ huggingface_hub
 regex
 # torch warns "Failed to initialize NumPy" at import without it (the local venv pins numpy<2)
 numpy
+# the safety classifier (GUARD=horizon|zlm): ONNX runtime + its tokenizer
+onnxruntime
+tokenizers

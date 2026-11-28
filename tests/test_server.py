@@ -21,6 +21,12 @@ from server.prompting import build_prompt, prefix_token_count
 TOKENIZER = "data/tokenizer.json"
 
 
+@pytest.fixture(autouse=True)
+def no_guard_download(monkeypatch):
+    """Tests never download a safety classifier: GUARD=none unless a test says otherwise."""
+    monkeypatch.setenv("GUARD", "none")
+
+
 @pytest.fixture(scope="session")
 def tok():
     return Tokenizer.load(TOKENIZER)
@@ -73,7 +79,9 @@ def read_events(response):
 
 # ---------------------------------------------------------------- basics
 def test_health_info_personas(client):
-    assert client.get("/api/health").json() == {"ok": True, "model": "ready", "detail": None}
+    assert client.get("/api/health").json() == {
+        "ok": True, "model": "ready", "detail": None,
+        "guard": {"name": "none", "label": "none", "status": "ready", "detail": None}}
 
     info = client.get("/api/info").json()
     assert info["context_length"] == 64
@@ -144,7 +152,8 @@ def test_streaming_and_persistence(client):
 
     types = [e["type"] for e in events]
     assert types[-1] == "done", events
-    assert set(types[:-1]) <= {"token"}
+    assert types[0] == "guard" and events[0]["decision"]["verdict"] == "allow"   # input check
+    assert set(types[1:-1]) <= {"token"}
     done = events[-1]
     assert 0 < done["tokens"] <= 5
     assert done["context_limit"] == 64
@@ -173,6 +182,7 @@ def test_disconnect_saves_partial_reply_and_frees_lock(client):
         convo, messages = db.get_conversation(c, cid), db.get_messages(c, cid)
 
     gen = reply_stream(st, convo, user_id, messages, NewMessage(content="x", max_new_tokens=20))
+    assert json.loads(next(gen)[len("data: "):])["type"] == "guard"      # the input check
     first = json.loads(next(gen)[len("data: "):])
     assert first["type"] == "token"
     assert st.lock.locked()

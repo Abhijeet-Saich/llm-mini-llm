@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 from server import db, model_loader
 from server.config import load_settings
-from server.guardrails import load_guard
+from server.guardrails import AllowAll, GuardHolder, decide, decision_record
 from server.personas import DEFAULT_PERSONA, PERSONAS, get_persona
 from server.prompting import build_prompt
 
@@ -102,11 +102,11 @@ def create_app():
         s = load_settings()
         db.init_db(s.db_path)
         app.state.settings = s
-        app.state.guard = load_guard()
         app.state.lock = threading.Lock()      # one generation at a time
         app.state.holder = model_loader.ModelHolder()
-        # Don't wait for the model: start serving now, load it in the background.
-        model_loader.start_loading(app.state.holder, s)
+        app.state.guard_holder = GuardHolder(s.guard)
+        # Don't wait: start serving now, load the guard and the model in the background.
+        model_loader.start_loading(app.state.holder, s, app.state.guard_holder)
         yield
 
     app = FastAPI(title="mini-llm", lifespan=lifespan)
@@ -136,7 +136,8 @@ def create_app():
     # ------------------------------------------------------------ info
     @app.get("/api/health")
     def health(request: Request):
-        return request.app.state.holder.health()
+        st = request.app.state
+        return {**st.holder.health(), "guard": st.guard_holder.health()}
 
     @app.get("/api/info")
     def info(request: Request):
@@ -151,7 +152,10 @@ def create_app():
             "device": m.device,
             "dtype": str(next(m.model.parameters()).dtype).removeprefix("torch."),
             "quantize": m.quantize,
-            "guard": st.guard.name,
+            "guard": st.guard_holder.name,
+            "guard_label": st.guard_holder.label,
+            "guard_status": st.guard_holder.status,
+            "guard_check_every": st.settings.guard_check_every,
             "model_source": m.source,
             "load_seconds": m.load_seconds,
             "threads": m.threads,
@@ -222,6 +226,12 @@ def create_app():
     def send_message(cid: str, body: NewMessage, request: Request):
         st = request.app.state
         require_model(request)                 # before saving anything
+        gh = st.guard_holder
+        if body.guardrails and not gh.ready:
+            what = ("failed to load: " + str(gh.detail) + ". Turn Guardrails off to chat without it"
+                    if gh.status == "error" else "is still loading. Try again in a few seconds")
+            raise HTTPException(503, f"The safety checker ({gh.label}) {what}.",
+                                headers={"X-Model-Status": "loading" if gh.status != "error" else "error"})
         # Save the user's message first, so it's kept whatever happens next.
         with conn(request) as c:
             convo = db.get_conversation(c, cid)
@@ -244,36 +254,79 @@ def token_bytes(tok, token_id):
 
 
 def usable(m):
-    """Messages that go into the prompt: not blocked, not empty."""
-    return m["content"].strip() and not (m["meta"] or {}).get("blocked")
+    """Messages that go into the prompt: not blocked, not empty, not part of a
+    self-harm support exchange (the model never sees those)."""
+    meta = m["meta"] or {}
+    return m["content"].strip() and not meta.get("blocked") and not meta.get("support")
+
+
+# Stored as the assistant message when the support card is shown (the UI shows
+# its own card, with links; this is the plain-text record of it).
+SUPPORT_TEXT = ("It sounds like you're going through something really painful. You're not alone, "
+                "and talking to someone can help. If you're in immediate danger, please contact your "
+                "local emergency services. In the US you can call or text 988 (Suicide & Crisis "
+                "Lifeline); for other countries, findahelpline.com lists free, confidential helplines.")
 
 
 def reply_stream(st, convo, user_msg_id, messages, body):
     """Generator of SSE lines. The assistant message is saved in `finally`, so it
     is stored even if the client disconnects halfway (Python closes the generator,
-    which runs the finally block)."""
+    which runs the finally block).
+
+    Guardrails (server/guardrails.py): the user's message is always checked, since
+    the self-harm and child-safety floor applies even with the toggle off; with the
+    toggle on, anything else the guard flags is blocked too. While generating, the
+    (prompt, reply so far) is checked every `guard_check_every` tokens and at the
+    end; a failed check stops generation at once."""
     s, model, tok = st.settings, st.holder.model, st.holder.tok
     stop = tok.special["<|assistant_end|>"]
     block_size = model.config.block_size
     history = [{"role": m["role"], "content": m["content"]} for m in messages if usable(m)]
+    gh = st.guard_holder
+    # Guard not ready (only if it failed to load; send_message refuses the toggle-on
+    # case): the floor still has the self-harm phrase list.
+    guard = gh.guard if gh.ready else AllowAll()
+    mode = "full" if body.guardrails else "floor"
+    # Output checks need a classifier; with the toggle off only the child-safety floor uses them.
+    check_output = guard.name != "none" and (body.guardrails or guard.has_minors_category)
+    decisions = []
 
     reply, shown = [], ""
-    stats, blocked, error = {}, None, None
+    stats, blocked, error, support = {}, None, None, False
     started = finished = False
     gen_seconds = 0.0
+
+    def record(verdict, tokens=None):
+        action, category = decide(verdict, body.guardrails)
+        decisions.append(decision_record(verdict, action, category, mode, tokens))
+        return action, category, sse({"type": "guard", "decision": decisions[-1]})
+
+    def done_event(n, ids_len=0):
+        return sse({"type": "done", "tokens": n,
+                    "tokens_per_sec": round(n / max(gen_seconds, 1e-9), 2) if n else 0.0,
+                    "context_tokens": ids_len + n if ids_len else 0, "context_limit": block_size})
+
     try:
-        if body.guardrails:
-            verdict = st.guard.check_input(history)
-            if not verdict.safe:
-                blocked = {"stage": "input", "category": verdict.category}
-                with db.connect(s.db_path) as c:
-                    db.set_message_meta(c, user_msg_id, {"blocked": blocked})
-                started = True                  # store the (empty) blocked reply
-                yield sse({"type": "blocked", **blocked})
-                finished = True
-                yield sse({"type": "done", "tokens": 0, "tokens_per_sec": 0.0,
-                           "context_tokens": 0, "context_limit": block_size})
-                return
+        action, category, event = record(guard.check_input(body.content))
+        yield event
+        if action == "support":
+            support = True
+            with db.connect(s.db_path) as c:
+                db.set_message_meta(c, user_msg_id, {"support": True})
+            started = True                      # store the support message
+            yield sse({"type": "support"})
+            finished = True
+            yield done_event(0)
+            return
+        if action == "block":
+            blocked = {"stage": "input", "category": category}
+            with db.connect(s.db_path) as c:
+                db.set_message_meta(c, user_msg_id, {"blocked": blocked})
+            started = True                      # store the (empty) blocked reply
+            yield sse({"type": "blocked", **blocked})
+            finished = True
+            yield done_event(0)
+            return
 
         persona = get_persona(convo["persona_id"]) or get_persona(DEFAULT_PERSONA)
         max_new = body.max_new_tokens or s.max_new_tokens
@@ -286,6 +339,7 @@ def reply_stream(st, convo, user_msg_id, messages, body):
             return
 
         idx = torch.tensor([ids], device=st.holder.device)
+        checked = 0                              # reply length at the last output check
         with st.lock:                           # other requests wait here
             started = True
             t0 = time.time()
@@ -301,24 +355,34 @@ def reply_stream(st, convo, user_msg_id, messages, body):
                     reply.append(token)
                     # A character can be split across tokens; wait until it's whole.
                     text = tok.decode(reply)
-                    if not text.endswith("�"):
+                    if not text.endswith("\ufffd"):
                         yield sse({"type": "token", "text": text[len(shown):]})
                         shown = text
+                    if check_output and len(reply) - checked >= s.guard_check_every:
+                        checked = len(reply)
+                        action, category, event = record(
+                            guard.check_output(body.content, text), tokens=len(reply))
+                        yield event
+                        if action == "block":
+                            blocked = {"stage": "output", "category": category}
+                            break               # stop generating right away
             finally:
                 gen_seconds = time.time() - t0
 
         text = tok.decode(reply)
-        if text != shown:
-            yield sse({"type": "token", "text": text[len(shown):]})
-        if body.guardrails:
-            verdict = st.guard.check_output(text)
-            if not verdict.safe:
-                blocked = {"stage": "output", "category": verdict.category}
-                yield sse({"type": "blocked", **blocked})
+        if not blocked:
+            if text != shown:
+                yield sse({"type": "token", "text": text[len(shown):]})
+            if check_output and reply and len(reply) != checked:
+                action, category, event = record(guard.check_output(body.content, text),
+                                                 tokens=len(reply))
+                yield event
+                if action == "block":
+                    blocked = {"stage": "output", "category": category}
+        if blocked:
+            yield sse({"type": "blocked", **blocked})
         finished = True
-        yield sse({"type": "done", "tokens": len(reply),
-                   "tokens_per_sec": round(len(reply) / max(gen_seconds, 1e-9), 2),
-                   "context_tokens": len(ids) + len(reply), "context_limit": block_size})
+        yield done_event(len(reply), len(ids))
     except Exception as e:                      # not GeneratorExit: that's a disconnect
         error = f"{type(e).__name__}: {e}"
         yield sse({"type": "error", "message": error})
@@ -327,9 +391,12 @@ def reply_stream(st, convo, user_msg_id, messages, body):
             meta = {"tokens": len(reply),
                     "tokens_per_sec": round(len(reply) / gen_seconds, 2) if gen_seconds else 0.0,
                     "prompt": stats, "blocked": blocked,
-                    "interrupted": not finished, "error": error}
+                    "interrupted": not finished, "error": error,
+                    "guard": {"name": guard.name, "decisions": decisions}}
+            if support:
+                meta["support"] = True
             # A blocked reply is not shown or kept, only recorded.
-            content = "" if blocked else tok.decode(reply)
+            content = SUPPORT_TEXT if support else "" if blocked else tok.decode(reply)
             with db.connect(s.db_path) as c:
                 db.add_message(c, convo["id"], "assistant", content, meta)
 
