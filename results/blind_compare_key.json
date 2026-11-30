@@ -1,0 +1,82 @@
+{
+ "1": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "2": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "3": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "4": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "5": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "6": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "7": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "8": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "9": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "10": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "11": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "12": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "13": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "14": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "15": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "16": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "17": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "18": {
+  "A": "int8-keephead",
+  "B": "none"
+ },
+ "19": {
+  "A": "none",
+  "B": "int8-keephead"
+ },
+ "20": {
+  "A": "int8-keephead",
+  "B": "none"
+ }
+}

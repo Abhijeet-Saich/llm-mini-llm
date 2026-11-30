@@ -1,0 +1,36 @@
+/* Layout of the design preview page only (#/design, dev). Tokens only. */
+.pv { max-width: 80rem; margin: 0 auto; padding: var(--space-6) var(--space-5) var(--space-8); background: var(--color-canvas); min-height: 100%; }
+.pv-top { display: flex; justify-content: space-between; align-items: flex-start; gap: var(--space-4); padding-bottom: var(--space-5); border-bottom: var(--border-width) solid var(--color-hairline); }
+.pv-section { padding: var(--space-6) 0 var(--space-2); }
+.pv-h { display: block; margin-bottom: var(--space-4); }
+.pv-swatches { display: grid; grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr)); gap: var(--space-3); }
+.pv-swatch { display: flex; gap: var(--space-3); align-items: center; }
+.pv-chip { width: var(--control-height); height: var(--control-height); border-radius: var(--radius-sm); border: var(--border-width) solid var(--color-hairline); flex: none; }
+.pv-swatch-text { display: flex; flex-direction: column; font-size: var(--text-xs); }
+.pv-type { display: flex; flex-direction: column; }
+.pv-type-row { display: grid; grid-template-columns: 7rem 1fr; gap: var(--space-4); align-items: baseline; padding: var(--space-3) 0; border-bottom: var(--border-width) solid var(--color-hairline); }
+.pv-row { display: flex; flex-wrap: wrap; gap: var(--space-5); align-items: center; margin-bottom: var(--space-4); }
+.pv-radius { width: var(--space-8); height: var(--space-7); border: var(--border-width) solid var(--color-control); display: grid; place-items: center; }
+.pv-spacing { display: flex; flex-direction: column; gap: var(--space-1); margin-bottom: var(--space-4); font-size: var(--text-xs); }
+.pv-space { display: flex; align-items: center; gap: var(--space-3); }
+.pv-space-bar { display: inline-block; height: var(--space-2); background: var(--color-ink-muted); }
+.pv-facts { max-width: 32rem; }
+.pv-mark { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); font-size: var(--text-xs); min-width: var(--space-8); }
+.pv-frame { border: var(--border-width) solid var(--color-hairline); border-radius: var(--radius-md); overflow: hidden; background: var(--color-canvas); }
+.pv-pad { padding: 0; }
+.pv-app { height: 44rem; }
+.pv-messages { max-width: var(--measure); }
+.pv-drawer-frame { max-width: var(--drawer-width); border: var(--border-width) solid var(--color-hairline); background: var(--color-surface-1); }
+.pv-grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: var(--space-4); }
+.pv-empty { padding-top: var(--space-6); }
+.pv-mt { margin-top: var(--space-3); }
+.pv-input { width: auto; }
+/* show the focus ring on every control in the focus section */
+.pv-focus .btn, .pv-focus .icon-btn, .pv-focus .input, .pv-focus .switch-input {
+  outline: var(--focus-width) solid var(--color-neon); outline-offset: var(--focus-width); box-shadow: var(--glow-neon);
+}
+/* below 900px the real drawer becomes an overlay; inside the preview's app mock,
+   hide it (the drawer is shown on its own in the next section) */
+@media (max-width: 899px) {
+  .pv-app .drawer-wrap, .pv-app .scrim { display: none; }
+}
